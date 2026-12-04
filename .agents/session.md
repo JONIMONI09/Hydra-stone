@@ -2227,6 +2227,14 @@ the ID stream must stay bit-identical (I1/I3).
   re-run for proof): hydra-test 234/0, jni-batch-test 128/0,
   large-model-test 7/0. The full `make test-run` baseline of this
   session (exit 0, all suites) stands — no C/Python source changed.
-- [ ] Push + PR (R17: owner merges); CI green on the PR (lint tier);
-  poll the first two main runs after merge: run 1 = cache SAVE
-  (evidence in the ccache step log), run 2 = cache HIT + pip cache hit.
+- [x] Push + PR (R17: owner merges); CI green on the PR (lint tier).
+- [x] **PR #95 status: CI GREEN** (2026-12-04): both workflow runs
+  (lint.yml 47413446089, ci.yml 47413446123) exit 0 — 17 pass / 4
+  skipping (build-test, neon-test, GPU bench, Android APK = the
+  standing main-only skips on a PR run) / 0 fail. Round 1's two fails
+  (python-lint, ai-threat-scan) fixed by the lockfile rename (commit
+  7d9ef85) and pass on round 2.
+- [ ] **Owner merge** (R17). After merge: main run 1 = ccache + pip
+  cache SAVE (evidence in the ccache/pip step logs), main run 2 =
+  cache HIT — the AFTER numbers for P0.5 get recorded there (P0
+  acceptance), then P0 checkboxes flip in PLANNING.md.
