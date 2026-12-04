@@ -2768,3 +2768,15 @@ Owner: "weiter, schaue Regelwerk, verbessern ggf, mache alles intelligent".
 - **ci-triage skill:** the new exit-code-only signature + the check-runs
   id-lookup + slug fixed to the current `Hydra-stone` (BestAI redirects).
 - Validator: `check_subagents.py` 25 checks / 0 failures.
+
+### CONFIRMED GREEN: main ed4abea, all 3 runs success, 9/9 jobs
+
+Run 47435045287 (and the 47435045481 / 47435045520 pushes) = **success**.
+All 9 jobs green: lint, JNI bridge, llama.cpp pin, Portability scan,
+GPU bench, build-test (ubuntu + macos), neon-test, Android APK. All three
+ccache proof steps = success AND both "Prove the build used ccache" steps
+= success (the host build genuinely used ccache with cacheable calls, not
+just the probe). The ccache P0 (main-only neon-test + build-test) is
+GREEN. **ccache fix-now task COMPLETE: main is green.** Rulebook
+improvements committed 1c751d6 (branch, 1 ahead of main; landing on main
+is the owner's merge call).
