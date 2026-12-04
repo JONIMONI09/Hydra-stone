@@ -234,6 +234,17 @@ unless they explicitly override it in the same session.
       timestamped status line per poll to the out_file, and exits
       0 (success/neutral) or 1 (failure/cancelled/timed out) when the
       run settles.
+    - Standing status monitor: `tools/ci_status_watch.sh [interval=30]`
+      (owner's "schaue möglichst 30 sec, dann in den Hintergrund"):
+      it keeps the CURRENT status fresh at all times — latest main
+      run per workflow + latest run on the session branch + open PRs —
+      in `/tmp/ci-status-latest.md` (overwritten per poll) and
+      appends one compact line per poll to `/tmp/ci-status.log`.
+      Start it ONCE per session segment via `start_process` and read
+      the latest file instead of firing ad-hoc queries; it never
+      exits on its own (24 h safety cap). `ci_run_watch.sh` stays the
+      single-run DEADLINE monitor (exits when one run settles — the
+      phase-acceptance evidence tool).
     - Start it with `start_process` (never a blocking `bash` — the
       platform kills bash at the timeout, a background process survives
       across turns).
@@ -276,3 +287,67 @@ unless they explicitly override it in the same session.
     remains. A monitor that outlives the turn is not an error — the
     process keeps running; collect it in the next turn (the R36
     out_file and the process log persist until then).
+39. **R39 — Post-merge sync: the SAME local branch, never a new one.**
+    Owner directive 2026-12-04 ("wenn committed und merged ist,
+    danach lokal aktualisieren, immer noch gleicher und nicht neuer").
+    After the owner merged a PR, BEFORE the next code edit:
+    1. `git fetch origin main`.
+    2. Integrate it into the session branch (keep the branch name):
+       `git merge --ff-only origin/main` when the branch is an
+       ancestor of main (normal merge-commit merges); otherwise a
+       real `git merge origin/main` (happens when the branch carries
+       commits after the last main merge, or the PR was
+       squash-merged and main holds new SHAs for the same content).
+       NEVER create a new local branch for post-merge work.
+    3. Verify: `git rev-list --count origin/main..HEAD` shows only
+       this session's own commits, and the working tree is preserved
+       (uncommitted phase work survives the merge when main does not
+       touch those files — if it does, commit it first).
+    4. (Re)start the standing status monitor (R36) and record the
+       post-merge numbers (the phase-acceptance evidence) in
+       `session.md` once the new main run settles.
+40. **R40 — No idle turns: prepare while waiting.** When every
+    remaining step depends on a background job (CI runs, long
+    builds), do USEFUL work that does not depend on it before
+    collecting at the next check-in (owner directive 2026-12-04:
+    "wenn nichts zu tun ist, evtl dann Linear schauen, oder anderer
+    Dokumentationen"): check the Linear ticket state (PRO-69+),
+    refresh documentation (README/CHANGELOG/`session.md` — R2 keeps
+    the plan alive), or prepare the next implementation step (read
+    the relevant source, design the change, write the test first).
+    "Waiting" is not a work item; "preparing while waiting" is.
+41. **R41 — Volatile external facts require a live web lookup, never
+    parametric memory** (owner directive 2026-12-04: "bei besonderen
+    Dingen ... unbedingt ... websuche machen"). "Special things" =
+    facts that change over time and that my training data predates or
+    may hold stale: **CVE IDs and their affected/fixed versions,
+    security advisories, library/npm/pip package versions and their
+    patched releases, external API/SDK/tool behaviour, anything
+    date-stamped or version-pinned.** Before acting on or documenting
+    ANY such fact:
+    1. Do a **web search — at least once, and MORE when the first
+       result is ambiguous, conflicting, or does not pin the exact
+       version/fact.** Never answer from memory (e.g. "cross-spawn was
+       fixed in 7.0.5") — the answer can be a whole release stale
+       (the cross-spawn 7.0.6 pin was vulnerable to THREE freshly
+       disclosed CVEs, only fixed in 7.1.0/7.1.1/7.1.2, all released
+       after any training cutoff).
+    2. Prefer **authoritative primary sources** over secondary blogs:
+       the package registry (`registry.npmjs.org`, PyPI), the vendor
+       advisory database / release notes, the project's own
+       security-advisory page. For a security-critical fix, cross-check
+       **at least two** sources before pinning a version.
+    3. This sandbox often restricts general web to an allowlist. When
+       the general web is blocked, a targeted query to the
+       **authoritative registry/advisory API that IS reachable**
+       (npm registry, PyPI, GitHub Advisory Database via `gh api`,
+       `dist-tags`/version lists) satisfies the requirement and is
+       usually MORE authoritative than a general search. This is how
+       the cross-spawn 7.1.2 pin was verified (registry `dist-tags` +
+       the advisory CVE-to-fixed-version table).
+    4. Record in `session.md` (R2): what was searched/queried, the
+       source, and the version/fact concluded, so the decision is
+       traceable and re-verifiable.
+    Complements R26 (do not trust a *description*): R41 is the
+    proactive half — go to the web for the volatile fact in the first
+    place, instead of trusting parametric memory at all.

@@ -127,6 +127,11 @@ typedef struct hydra_moe_merge {
     uint32_t target;    /* the id of string(left)+string(right)  */
 } hydra_moe_merge_t;
 
+/* One worker of the P1.1 thread pool (opaque here; the definition
+ * lives in hydra_moe.c). NULL pool when the thread count is 1 - the
+ * legacy serial path with zero overhead. */
+struct moe_worker;
+
 /* The engine handle (public, the repository pattern). */
 struct hydra_moe {
     hydra2_container_t container;
@@ -143,6 +148,38 @@ struct hydra_moe {
     float *expert_f32buf;        /* layout 1: dequantized expert (F32) */
     float *q4_scratch;           /* round 16: one-row Q4_0 dequant
                                    scratch (max(dim, inter) floats) */
+    /* P1.5 (round 24): expert payload LRU cache (read-only
+     * optimization). Disabled (all NULL/0) when the budget is 0.
+     * The budget is honored EXACTLY: capacity = budget / expert_bytes
+     * entries, pre-allocated at open. A cache hit copies the payload
+     * into expert_scratch, a miss runs the container pread path and
+     * then caches the payload - the compute always reads
+     * expert_scratch, so results are bit-identical with the cache on
+     * and off. Eviction is deterministic (lowest access sequence). */
+    uint8_t *expert_cache;       /* ecache_cap * expert_bytes */
+    uint32_t *ecache_layer;      /* per-entry key, 0 = empty slot */
+    uint32_t *ecache_eid;
+    uint64_t *ecache_seq;        /* access order (0 = empty slot) */
+    uint32_t ecache_cap;         /* 0 = disabled */
+    uint64_t ecache_next_seq;
+    uint64_t ecache_hits;
+    uint64_t ecache_misses;
+    /* P1.1 (round 24): worker pool. NULL + n_threads 1 = the legacy
+     * serial path (no pool is ever created for --threads 1).
+     *
+     * Determinism contract (BIT-IDENTICAL for any thread count):
+     * the workers partition the ROWS of a mat-vec; each row is
+     * computed by exactly one worker with the exact serial summation
+     * (plain source-order F32 accumulator). No row mixes orders, so
+     * the logits - and therefore the greedy token stream and its
+     * hash - are thread-count independent by construction (owner
+     * acceptance: "Stream-Hash = 1-Core-Wert"). Tests pin both
+     * properties (test: parity 1/2/4, then serial). */
+    struct moe_worker *workers;
+    uint32_t n_threads;          /* always >= 1 (1 = serial) */
+    uint32_t q4_scratch_width;   /* widest Q4_0 row (max dim, inter),
+                                    0 when no Q4_0; sizes the pool's
+                                    private per-worker scratch */
     /* Vocabulary (role 8, FORMAT-V2.md 3.2.3) - present when the file
      * carries a 'vocab' tensor; inference works without it. */
     int has_vocab;
@@ -191,6 +228,33 @@ typedef struct hydra_moe hydra_moe_t;
  */
 int hydra_moe_open(const char *path, hydra_moe_t *m);
 void hydra_moe_close(hydra_moe_t *m);
+
+/* P1.5: open with an expert payload LRU budget in MiB (0 = no cache,
+ * byte-identical to hydra_moe_open). The budget is checked at load
+ * time (the expert geometry is known by then): a budget smaller than
+ * ONE expert payload is a loud refusal -10 (the message names the
+ * file, the budget and the payload size, per the FORMAT-V2 5.2
+ * discipline) - a cache that cannot hold a single entry cannot be
+ * honored, and a silent fall-back would hide the misconfiguration.
+ * A refused open leaves *m in the closed state (safe to close). */
+int hydra_moe_open_cached(const char *path, hydra_moe_t *m,
+                          uint64_t budget_mib);
+
+/* P1.5 stats (all 0 when the cache is disabled). */
+uint64_t hydra_moe_expert_cache_hits(const hydra_moe_t *m);
+uint64_t hydra_moe_expert_cache_misses(const hydra_moe_t *m);
+uint32_t hydra_moe_expert_cache_capacity(const hydra_moe_t *m);
+
+/* P1.1: set the worker pool size. n <= 1: NO pool is created (or an
+ * existing one is released) - the exact legacy serial path, zero
+ * overhead. n > 1: a pthread pool of n workers; n is clamped DOWN to
+ * the online CPU count (the clamping is announced on stderr). Must be
+ * called after open, and not while a forward is in flight (the CLI
+ * sets it once, before the generation loop). Returns 0 on success,
+ * -1 on a bad state, -9 on allocation/creation failure. */
+int hydra_moe_set_threads(hydra_moe_t *m, uint32_t n);
+/* 1 = serial (no pool), otherwise the pool size. */
+uint32_t hydra_moe_thread_count(const hydra_moe_t *m);
 
 /* Copy the resolved config. 0 on success, -1 on bad argument. */
 int hydra_moe_config(const hydra_moe_t *m, hydra_moe_config_t *out);

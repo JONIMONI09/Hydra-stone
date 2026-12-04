@@ -2393,3 +2393,227 @@ work. Codified:
   P1.7 `--bench` fields (tokens/s, load ms, peak RSS via
   getrusage, thread count, --json parity), P1.8 gates + R21
   baseline. P1.9 (above) already implemented locally.
+
+---
+
+## Round 25 — 2026-12-04 — Phase 1 implemented (threads + expert cache + MoE --bench + P1.9), local gates green; P0-fix PR #96 pending owner merge
+
+### Context (owner directive, 2026-12-04)
+
+"PR #96 ist gemerged! Prüfe den grünen main-Run, hake P0 in
+PLANNING.md ab und starte dann direkt mit der
+Phase-1-Implementierung (--threads, Expert-Cache, --bench + dein
+fertiger P1.9-Fix). Verbessere deine Reglungen noch einmal … ein
+Script, der dann immer status im Hintergrund hält … schaue möglichst
+30 sec, wenn es länger dauert, dann in den Hintergrund schieben, und
+wenn nichts zu tun ist, evtl dann Linear schauen, oder anderer
+Dokumentationen, bis du dann nochmal etwas später vorbeischaust!!!
+verbessere deinen Workflow!!! wenn committed und merged ist, branch
+lokal aktualisieren, immer noch gleicher und nicht neuer."
+
+### Facts checked (R7, no claims without data)
+
+- `gh api repos/.../pulls/96` at 2026-12-04 ~21:05 UTC:
+  `state=open, merged_at=null` — the owner reported the merge, the
+  API did not confirm it at check time (possible delay or the click
+  did not land). The standing status monitor
+  (`tools/ci_status_watch.sh`, started via `start_process`, 30 s
+  polls, R36/R40) watches for it: latest main run per workflow +
+  latest branch run + open PRs, in `/tmp/ci-status-latest.md`.
+- Post-merge sync happened on the SAME branch (R39): `origin/main`
+  (83a3582) was not an ancestor of the branch tip (324fd0b, which
+  carried the #96 line), so a real `git merge origin/main` was
+  required (6ca22a7) — content-wise both sides already agreed. The
+  uncommitted P1.9 files survived (main touched none of them).
+- `make all`: 0 warnings 0 errors.
+
+### Implementation (Phase 1, PLANNING.md §4)
+
+- **P1.1 `--threads N`** (`src/hydra_moe.c` + `include/hydra_moe.h`
+  + `src/main.c`): pthread pool, created by `hydra_moe_set_threads`
+  (after open, before the first forward — CLI contract), workers
+  created+joined per mat-vec, idle between; `N` clamped DOWN to
+  `sysconf(_SC_NPROCESSORS_ONLN)` (loud); `N <= 1` => NO pool (the
+  exact legacy path, zero overhead); per-worker private Q4_0
+  dequant scratch sized to `max(dim, inter)` (known at open, reused
+  at pool creation).
+- **P1.2 row-parallel mat-vec**: `moe_run_rows()` dispatches F32 +
+  Q4_0; the ROWS are partitioned, each row computed by exactly one
+  worker with the exact serial summation => **bit-identical to the
+  serial kernel for ANY thread count** (stronger than the original
+  "deterministic per thread count" plan — the owner's acceptance
+  "Stream-Hash = 1-Core-Wert" demands it). Rows < 8 stay serial
+  (pthread overhead threshold, result unaffected). `moe_mv` gained
+  the handle parameter; all 6 trunk call sites + the 3 expert
+  mat-vec pairs + the expert down projection moved to the dispatcher.
+- **P1.5 expert cache**: LRU over whole expert payloads
+  (`moe_expert_read` — hit/miss both deliver the payload into
+  `expert_scratch`, compute path untouched => bit-identity by
+  construction); capacity = budget/expert_bytes EXACTLY
+  (pre-allocated, budget in MiB, default 256 via the CLI, 0 = off);
+  budget < 1 payload => loud `-10` refusal (file + budget + payload
+  size, 5.2 discipline); deterministic eviction (lowest access
+  sequence, 0 = empty slot); stats API + `--json`/human output.
+- **P1.7 MoE `--bench`**: `run_moe_benchmark()` in `src/main.c`
+  (the v1 `run_benchmark` drives structural state and cannot run
+  this engine): greedy N steps, JSON to stdout (tokens/s, load_ms,
+  peak RSS via `getrusage`, threads, expert_cache stats, token
+  stream for parity hashing), human lines on stderr; default 100
+  steps (v1 default 10000 would not finish). The normal `--json`
+  run gained `threads`/`expert_cache`/`load_ms`/`peak_rss_kib`/
+  `tokens_per_s`.
+- **P1.6 parity tests** (`tests/test_hydra_moe.c`): 4 new sections,
+  59 assertions — token-stream + full-logit parity across
+  (1,0)/(2,0)/(4,0)/(2,256)/(4,256)/(8,256) on F32/Q4_0/GQA
+  fixtures (8 clamps to the CPU count — the identity must hold
+  after clamping, no literals, R21); cache stats positive; 0-budget
+  => all counters 0; the `-10` refusal against a REAL 3 MiB-payload
+  fixture (new 10th fixture `.hydra2-moefix-lg`, added to
+  `tools/make_moe_fixtures.sh` — the single source of truth, so
+  main + sanitizer leg pick it up automatically); `set_threads`
+  edge cases (closed handle, clamp, back to 1). hydra-moe suite:
+  **216 -> 275** (R21).
+
+### Bug found and fixed in this round (R3, in errors.md)
+
+- **Q4_0 pool path read 1 byte past the expert blob** (segfault at
+  threads > 1 on the Q4_0 fixture): `moe_run_rows` received
+  `row_bytes = sub` (the WHOLE sub-matrix, rows*row_bytes) instead
+  of the PER-ROW `cols*18/32`. ASan (`/tmp/hr-asan`) pinpointed
+  `q40_row_dequant` reading at the right edge of the 6912-byte
+  region; the fix passes `dim*18/32` for gate/up and `inter*18/32`
+  for the down projection. The serial path was unaffected (it
+  computes row_bytes internally) — which is why only threads > 1
+  crashed. After the fix: ASan clean, parity 54/54 (9 fixtures x
+  1/2/4 threads x cache 0/256) and the Q4_0 CLI stream runs.
+
+### Local verification (all 2026-12-04, R32: measured, not claimed)
+
+- `make test-run` **exit 0** (background job): all suites green;
+  hydra-moe 275/0; gguf 101/0; text_prompt_check ok (incl. P1.9
+  section 7).
+- ASan build (`-fsanitize=address`): Q4_0 + F32 fixtures at
+  threads 1/2/4 with cache 256 — clean (post-fix).
+- `--bench 16` on the F32 fixture: 1T 4662 tok/s vs 2T 2599 tok/s
+  (the toy model is 9 KB — below the threshold where parallelism
+  wins; the owner's 1.1B acceptance will show the real number),
+  cache 58 hits / 6 misses, streams identical 1T vs 2T.
+
+### Rules improved this round (owner: "Verbessere deine Reglungen")
+
+- **R39** (rules.md): post-merge sync = the SAME local branch,
+  never a new one (ff-merge or real merge, verify ahead-count,
+  restart the standing monitor). Replaces the old per-concern
+  branch idea entirely.
+- **R40** (rules.md): no idle turns — while CI runs, do the Linear
+  check / doc refresh / next-step preparation, collect at the next
+  check-in.
+- **tools.md** (R37): the two watch scripts (standing vs
+  single-run) and the new CLI knobs documented.
+
+### Standing status monitor (owner spec, implemented + fixed)
+
+`tools/ci_status_watch.sh [interval=30]`: 30 s polls (owner:
+"schaue möglichst 30 sec"), one compact line per poll appended to
+`/tmp/ci-status.log`, the current status block OVERWRITTEN into
+`/tmp/ci-status-latest.md` (the agent reads the file instead of
+blocking — R36/R38). Two bugs found on first live use (both fixed +
+documented in the script): the runs API returns
+`{total_count, workflow_runs: [...]}` (the first version iterated
+the wrapper and died on the total_count number), and the list items
+carry `.id` (not `.databaseId`) + dependabot "Graph Update" runs
+crowd out per_page=8 (now per_page=30 + workflow whitelist).
+24 h safety cap (`CI_WATCH_MAX_POLLS`).
+
+### State at this round's commit
+
+- [x] Phase 1 implemented: P1.1, P1.2, P1.5, P1.6, P1.7 + P1.9
+  (already done in round 24, now committed with the phase).
+- [x] P1.3 / P1.4 documented as NOT implemented (conditional on a
+  1.1B profile the sandbox cannot produce — R32), with the
+  re-entry trigger in PLANNING.md.
+- [x] Local gates: make test-run exit 0, ASan clean, text_prompt ok.
+- [x] PLANNING.md P1 checkboxes + status header updated;
+  CHANGELOG round-25 entry; tools.md + rules.md (R39/R40).
+- [ ] PR pushed (same branch, R39) + CI green (8/8 + 12/12 + ASan
+  legs) => owner merges => the NEW main run is the P0 "run 1"
+  baseline (the ccache SAVE evidence) + the P1 acceptance starts
+  with it (HIT numbers land with the NEXT main run).
+- [ ] Owner machine acceptance (P1): 1.1B, 16 tokens, greedy,
+  4 numbers (1/N cores x cache off/on) + stream hash = 1-core
+  value — commands:
+  `./hydra-run tinyllama.hydra2 --bench 16 --threads {1,2,4} --expert-cache {0,256}`
+  (JSON carries the token stream for the hash).
+
+---
+
+## Round 26 — 2026-12-04 — Dependabot: pin transitive cross-spawn to 7.1.2 (3 alerts, 1 Critical) + new rule R41 (web-search volatile facts)
+
+**Session start (R33):** 2026-12-04 (branch arena/18c6ce18-bestai). Read: AGENTS.md, session.md (round 25), errors.md (top), rules.md (R1-R41), user.md, Environment.md, skills/ci-triage.
+
+### Owner directive (2026-12-04)
+
+Screenshot of `github.com/.../security/dependabot`: 3 open + 1 closed
+alerts, all `cross-spawn` (npm, transitive, `package-lock.json`). Fix
+them. ALSO record in the rules + skills that I must web-search (>= once,
+more if needed) for "special things".
+
+### Facts checked (R41 — web-searched, not from memory)
+
+- **web_search** for the cross-spawn CVEs returned the full advisory
+  chain (disclosed 2026-11-28 -> 12-01, all AFTER the 7.0.6 pin):
+  * CVE-2026-137199 (Critical, CVSS 9.2) — batch-file command
+    injection — fixed 7.1.0
+  * CVE-2026-137197 (High) — non-plain-command injection; the 7.1.0
+    fix was bypassable — fixed 7.1.1
+  * CVE-2026-137198 (High) — backslash-before-quote arg injection —
+    fixed 7.0.x->7.1.0
+- **registry.npmjs.org** `dist-tags`: `latest=8.0.0`, `7x=7.1.2`,
+  `6x=6.0.10`; 7.1.2 published 2026-11-29 (the 7.x release that also
+  fixes a batch-file regression 7.1.0 introduced). Target = **7.1.2**.
+- The Dependabot-alerts REST endpoint (`gh api .../dependabot/alerts`)
+  returns 403 for the `gh` integration token — the registry `dist-tags`
+  + the advisory CVE->fixed-version table are the authoritative
+  fallback (both reachable in this sandbox). Recorded as R41 guidance.
+
+### Implementation
+
+- `package.json`: added `"overrides": { "cross-spawn": "7.1.2" }`
+  (cross-spawn is TRANSITIVE — via `eslint ^7.0.6` — so it is pinned
+  with an override, the advisory-recommended approach for transitive
+  deps; eslint's `^7.0.6` range still accepts 7.1.2).
+- `npm install` regenerated `package-lock.json`: minimal 3-line diff
+  (version/resolved/integrity), 7.0.6 -> 7.1.2. Nothing else changed.
+
+### Verification (R7/R32, measured)
+
+- `npm audit` -> **0 vulnerabilities**.
+- `node -e "require('cross-spawn/package.json').version"` -> **7.1.2**
+  (the actually-loaded copy).
+- `npm run lint` (the exact CI command; eslint is the cross-spawn
+  consumer) -> exit 0.
+- `git diff` = package.json (+3) + package-lock.json (3 lines);
+  `node_modules` is gitignored (not committed).
+
+### New rule R41 (owner directive)
+
+`.agents/rules.md` R41 — volatile external facts (CVE IDs + affected/
+fixed versions, advisories, package/library versions + patched
+releases, external API behaviour) require a LIVE web lookup, never
+parametric memory: search >= once (more if not pinned), prefer the
+authoritative registry/advisory source, and in an allowlisted sandbox a
+targeted query to the reachable registry/advisory API satisfies it;
+record the search + source + conclusion in session.md (R2).
+Cross-referenced in the `session-workflow` skill (During-work bullet +
+the session-start rule range R1-R35 -> R1-R41) and the `ci-triage`
+skill (security-scan/Dependabot triage note).
+
+### State at this round's commit
+
+- [x] Dependabot cross-spawn alerts fixed (7.0.6 -> 7.1.2), npm audit 0.
+- [x] R41 added to rules.md + session-workflow + ci-triage skills.
+- [x] CHANGELOG + session.md updated (R2).
+- [ ] Push is still BLOCKED by the open PR #96 (round 25): this round's
+  change (package.json + package-lock.json + the .agents docs) sits on
+  the same branch; it is committed locally and will go out with the P1
+  PR (or its own, once #96 merges and main syncs per R39).

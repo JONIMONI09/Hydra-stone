@@ -2,6 +2,95 @@
 All notable changes to this project, per change, are recorded here and in
 `.agents/session.md` (.agents/rules.md R2). Newest entries first.
 
+## 2026-12-04 (round 26) — Dependabot: pin transitive `cross-spawn` to 7.1.2 (fixes 3 open alerts, 1 Critical); new rule R41 (web-search volatile facts)
+
+Three Dependabot alerts opened on `cross-spawn` (npm, **transitive**,
+via `eslint ^7.0.6`, pinned in `package-lock.json` at **7.0.6**) — the
+advisories were disclosed 2026-11-28→12-01, after 7.0.6 shipped:
+
+- **CVE-2026-137199** (Critical, CVSS 9.2) — command injection on
+  Windows when spawning batch files → fixed in **7.1.0**
+- **CVE-2026-137197** (High) — command injection when the command is
+  not a plain program name/path (the 7.1.0 fix was bypassable) →
+  fixed in **7.1.1**
+- **CVE-2026-137198** (High) — argument injection via a backslash
+  before a double quote → fixed in **7.1.0**
+
+**Fix:** `cross-spawn` is a transitive dependency, so it is pinned with
+an npm `overrides` entry in `package.json` → `7.1.2` (the 7.x release
+that also repairs a batch-file regression 7.1.0 introduced, per the
+advisory + registry `dist-tags`; verified against the npm registry and
+the GitHub Advisory Database — R41). `npm install` regenerated
+`package-lock.json` with a minimal 3-line diff (7.0.6 → 7.1.2).
+**Verified:** `npm audit` → 0 vulnerabilities; the loaded version is
+7.1.2; `npm run lint` green (the eslint path that consumes
+cross-spawn).
+
+**New working rule R41** (owner directive: web-search volatile
+external facts): CVE IDs, advisories, and package/library versions +
+their patched releases are never answered from memory — web-search at
+least once (more if not pinned), prefer the authoritative
+registry/advisory source, record it in `session.md`. Recorded in
+`.agents/rules.md` (R41), cross-referenced in the `session-workflow`
+and `ci-triage` skills.
+
+## 2026-12-04 (round 25) — Phase 1: multithreaded MoE decode + expert payload cache + MoE `--bench` (+ the P1.9 text-out fix)
+
+Phase 1 of the [PLANNING.md](PLANNING.md) sequence (owner GO 2026-12-04):
+the I/O-bound single-core `.hydra2` decode becomes a parallel,
+cache-friendly decode — **with the result bytes unchanged** (invariant I1:
+the greedy token stream, and therefore its hash, is bit-identical for any
+thread count and with the expert cache on or off — the owner's acceptance
+"Stream-Hash = 1-Core-Wert", proven, not assumed).
+
+- **`--threads N` (P1.1):** a pthread worker pool in `src/hydra_moe.c`
+  (`hydra_moe_set_threads`), reused for every token, `N` clamped down to
+  the online CPU count (loud). `--threads 1` (the default) creates NO
+  pool — the exact legacy serial path, zero overhead.
+- **Row-parallel mat-vec (P1.2):** F32 and Q4_0 mat-vecs split by ROW
+  (rows are independent); each row is computed by exactly one worker with
+  the exact serial summation, so the logits are bit-identical to the
+  single-thread kernel for ANY thread count (no re-association of the
+  pinned F32 streams). Rows < 8 stay serial.
+- **Expert payload LRU cache (P1.5):** `--expert-cache MB` (default
+  **256**, the owner's decision; `0` = off). The MiB budget is honored
+  EXACTLY (capacity = whole number of expert payloads, pre-allocated at
+  open); a budget below ONE payload is the loud `-10` refusal (5.2
+  discipline), never a silent downgrade. A hit/miss both deliver the
+  payload into the same `expert_scratch`, so the compute path is
+  untouched — bit-identity with cache on/off is by construction. Eviction
+  is deterministic (lowest access sequence). `hits`/`misses`/`capacity`
+  in `--json` and the human output.
+- **MoE `--bench` (P1.7):** `.hydra2` files run a dedicated benchmark
+  loop (the v1 bench drives the structural state and cannot run this
+  engine): tokens/s, load_ms, **peak RSS** (`getrusage`), thread count,
+  expert-cache stats, and the token stream in the JSON (so a parity check
+  can hash it). Human lines go to stderr; stdout stays pure JSON. Default
+  100 steps (a dense MoE step is orders of magnitude costlier than the v1
+  step). The normal `--json` run gains the same new fields.
+- **P1.9 — the `[Text-out]:` truncation fix (owner's 1.1B report):**
+  root cause = the CLI appended a NUL after EVERY token, so every
+  NUL-terminated consumer stopped at the first decoded token (the ID
+  stream was always complete). Tokens are now concatenated WITHOUT a
+  separator (BPE strings tile the source text) and NUL-terminated once;
+  a failed decode is counted and reported loudly (`text_decoded`/
+  `text_skipped` in JSON). `tools/text_prompt_check.sh` gained a
+  falsifiable regression section.
+- **Parity tests (P1.6):** four new sections in `tests/test_hydra_moe.c`
+  (59 assertions) pin the token stream AND a full logit vector as
+  bit-identical across 1/2/4/8 threads × cache on/off on F32/Q4_0/GQA
+  fixtures, plus the cache stats, the `-10` refusal (against a real
+  3 MiB-payload fixture) and the `set_threads` edge cases. hydra-moe
+  suite: **216 → 275** (R21).
+- **Local gates:** `make test-run` exit 0 (all suites), the pool + Q4_0
+  path ASan-clean (it caught a per-ROW vs per-SUB-MATRIX `row_bytes`
+  off-by-rows before merge), `text_prompt_check.sh` green.
+- **P1.3 (expert-parallel FFN) / P1.4 (attention heads):** NOT
+  implemented — both are conditional on a 1.1B profile the sandbox cannot
+  produce (no GPU/HF egress, R32); the two orthogonal levers above already
+  remove the dominant costs. Documented in PLANNING.md with the re-entry
+  trigger (the owner's acceptance numbers).
+
 ## 2026-12-04 (round 23, PR #95) — CI caches its builds and dependencies; the workflow formatter is green
 
 Phase 0 of the [PLANNING.md](PLANNING.md) sequence (owner GO 2026-12-04):

@@ -98,4 +98,26 @@ assert len(d["tokens"]) == 16, d
 assert d["start_token"] == 10, d   # 42 % 16 (vocab 16)
 PY
 
-echo "text_prompt_check: ok (BPE parity, JSON echo, loud refusals, ring + defaults)"
+# 7) [Text-out] display (round 24, P1.9 - owner report 2026-12-04):
+#    the decoded text must carry EVERY generated token, not just the
+#    first one. The pre-fix accumulator wrote a NUL after each token
+#    ("tok0\0tok1\0..."), so every NUL-terminated consumer
+#    (printf("%s"), json_print_string) stopped at the FIRST token:
+#    this exact run printed `[Text-out]: a` for the 8-token stream
+#    below while [Tokens] was full. Fixture token strings
+#    (make_model.py --moe-full, deterministic): 0 = "a", 6 = "cd",
+#    so the full decode is "a" + 7x"cd".
+T="$(./hydra-run "$TMP/vocab.hydra2" 0 8 --text-prompt abcd | grep '^\[Text-out\]')"
+echo "$T" | grep -q '^\[Text-out\]: acdcdcdcdcdcdcd$' \
+  || fail "[Text-out] does not decode ALL tokens (pre-fix NUL-separator truncation)"
+# the JSON twin carries the same full text plus honest decode counts
+# (P1.9a: a dropped decode must be visible, never a silent continue).
+J2="$(./hydra-run "$TMP/vocab.hydra2" 0 8 --text-prompt abcd --json)"
+python3 - "$J2" <<'PY' || fail "JSON generated_text / decode counts broken"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["generated_text"] == "acdcdcdcdcdcdcd", d
+assert d["text_decoded"] == 8 and d["text_skipped"] == 0, d
+PY
+
+echo "text_prompt_check: ok (BPE parity, JSON echo, loud refusals, ring + defaults, Text-out display)"

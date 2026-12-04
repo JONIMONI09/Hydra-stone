@@ -31,7 +31,7 @@ rounds live in `.agents/docs/SESSION-ARCHIVE.md`):
    what the owner directed.
 3. **Read `.agents/errors.md`** — the top recent entries; check
    whether the current task touches an area with past errors.
-4. **Read `.agents/rules.md`** — the standing rules (R1–R35).
+4. **Read `.agents/rules.md`** — the standing rules (R1–R41).
 5. **Read `.agents/user.md`** — the owner's standing directives
    (highest priority after safety).
 6. **Read `.agents/Environment.md`** — the section for this AI only
@@ -55,6 +55,13 @@ probabilistically; only enforcement guarantees it).
    for small tasks.
 
 ## During work (MANDATORY)
+
+- **Volatile external fact (CVE, advisory, package/library version,
+  patched release, external API behaviour)? Web-search it first — at
+  least once, more if the answer is not pinned. Never answer a
+  version/CVE from memory (R41). Prefer the authoritative
+  registry/advisory source; record what you searched + the source in
+  `session.md` (R2).
 
 - After **every** completed step: update the plan/status in
   `.agents/session.md`. No exceptions — a stale plan is a broken plan.

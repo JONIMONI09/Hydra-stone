@@ -14,10 +14,12 @@
 #include "hydra_v2_container.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ------------------------------------------------------------------ */
 /* internals                                                          */
@@ -29,6 +31,14 @@ typedef hydra_moe_tensor_t moe_tensor_t;
 typedef hydra_moe_layer_t moe_layer_t;
 
 #define MOE_NAN_CHECK(v) (!(isfinite(v)))
+
+/* P1.1/P1.5 forward declarations (defined below, used by the close
+ * path and the mat-vec dispatch). */
+static void moe_pool_destroy(hydra_moe_t *m);
+static void moe_run_rows(hydra_moe_t *m, const float *W,
+                         const uint8_t *Wq, const float *x, float *y,
+                         uint32_t rows, uint32_t cols,
+                         float *shared_scratch, size_t row_bytes);
 
 /* Loud refusal helper: the 5.2 discipline (name the file, the field,
  * the value, and the section). Returns the error code to propagate. */
@@ -512,10 +522,14 @@ static const hydra2_tensor_entry_t *moe_find_quiet(const hydra_moe_t *m,
     return NULL;
 }
 
-int hydra_moe_open(const char *path, hydra_moe_t *m)
+/* P1.5: the shared open implementation. budget_mib = 0 keeps the
+ * legacy behavior exactly (no cache allocations at all). */
+int hydra_moe_open_core(const char *path, hydra_moe_t *m,
+                        uint64_t budget_mib)
 {
     if (!path || !m) return -1;
     memset(m, 0, sizeof *m);
+    m->n_threads = 1; /* the serial path is the default (P1.1) */
     if (hydra2_open(&m->container, path) != HYDRA2_OK) {
         moe_refuse(path, "container", "the .hydra2 reader refused the file "
                      "(see its message above)", -2);
@@ -872,7 +886,46 @@ int hydra_moe_open(const char *path, hydra_moe_t *m)
                 rc = moe_refuse(path, "memory", "out of memory", -9);
                 goto fail;
             }
+            /* P1.1: the pool's private per-worker Q4_0 scratch is
+             * sized to the same widest row (known at open, reused
+             * when set_threads builds the pool later). */
+            m->q4_scratch_width = widest;
         }
+    }
+    /* P1.5: the expert payload LRU. The MiB budget is honored
+     * EXACTLY - the capacity is a whole number of expert payloads,
+     * pre-allocated now. A budget smaller than one payload is a loud
+     * refusal (-10), never a silent downgrade (the cache could not
+     * serve a single expert; falling back would hide the
+     * misconfiguration). */
+    if (budget_mib > 0u) {
+        const uint64_t payload = (uint64_t)m->expert_bytes;
+        uint32_t cap = (uint32_t)((budget_mib << 20) / payload);
+        if (cap == 0u) {
+            char d[230];
+            snprintf(d, sizeof d,
+                     "the expert cache budget %llu MiB is smaller than "
+                     "one expert payload (%llu bytes) - raise the "
+                     "budget or pass 0 to disable the cache",
+                     (unsigned long long)budget_mib,
+                     (unsigned long long)payload);
+            rc = moe_refuse(path, "expert-cache", d, -10);
+            goto fail;
+        }
+        m->expert_cache = (uint8_t *)malloc((size_t)cap * payload);
+        m->ecache_layer = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        m->ecache_eid = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        m->ecache_seq = (uint64_t *)calloc(cap, sizeof(uint64_t));
+        if (!m->expert_cache || !m->ecache_layer || !m->ecache_eid ||
+            !m->ecache_seq) {
+            rc = moe_refuse(path, "memory", "out of memory", -9);
+            goto fail;
+        }
+        m->ecache_cap = cap;
+        fprintf(stderr, "[MoE] expert cache: %u slots x %llu bytes "
+                 "(budget %llu MiB honored exactly)\n",
+                 (unsigned)cap, (unsigned long long)payload,
+                 (unsigned long long)budget_mib);
     }
     /* --- vocabulary + merges (role 8, FORMAT-V2.md 3.2.3) -------- */
     {
@@ -921,6 +974,17 @@ fail:
     return rc;
 }
 
+int hydra_moe_open(const char *path, hydra_moe_t *m)
+{
+    return hydra_moe_open_core(path, m, 0u);
+}
+
+int hydra_moe_open_cached(const char *path, hydra_moe_t *m,
+                          uint64_t budget_mib)
+{
+    return hydra_moe_open_core(path, m, budget_mib);
+}
+
 void hydra_moe_close(hydra_moe_t *m)
 {
     if (!m) return;
@@ -950,6 +1014,19 @@ void hydra_moe_close(hydra_moe_t *m)
     m->expert_f32buf = NULL;
     free(m->q4_scratch);
     m->q4_scratch = NULL;
+    /* P1.1: the pool (its workers are idle - every mat-vec joined
+     * its workers; the CLI contract is set-threads before forward). */
+    moe_pool_destroy(m);
+    /* P1.5: the expert payload LRU. */
+    free(m->expert_cache);
+    m->expert_cache = NULL;
+    free(m->ecache_layer);
+    m->ecache_layer = NULL;
+    free(m->ecache_eid);
+    m->ecache_eid = NULL;
+    free(m->ecache_seq);
+    m->ecache_seq = NULL;
+    m->ecache_cap = 0;
     free(m->vocab_blob);
     m->vocab_blob = NULL;
     free(m->vocab_off);
@@ -1167,15 +1244,19 @@ static void moe_matvec_q40(const uint8_t *Wq, const float *x, float *y,
 }
 
 /* Dispatch: F32 tensors take the plain kernel, Q4_0 tensors the
- * in-kernel dequant path (the caller passes the shared row scratch). */
-static void moe_mv(const moe_tensor_t *t, const float *x, float *y,
-                   uint32_t rows, uint32_t cols, float *q4_scratch)
+ * in-kernel dequant path (the caller passes the shared row scratch,
+ * used only on the serial path - the pool path uses private
+ * per-worker scratch). P1.1: both run through the row-parallel
+ * dispatcher (bit-identical results, any thread count). */
+static void moe_mv(hydra_moe_t *m, const moe_tensor_t *t,
+                   const float *x, float *y, uint32_t rows, uint32_t cols,
+                   float *q4_scratch)
 {
     if (t->type_id == HYDRA2_Q4_0)
-        moe_matvec_q40((const uint8_t *)t->data, x, y, rows, cols,
-                       q4_scratch);
+        moe_run_rows(m, NULL, (const uint8_t *)t->data, x, y, rows, cols,
+                     q4_scratch, (size_t)cols * 18u / 32u);
     else
-        moe_matvec(t->data, x, y, rows, cols);
+        moe_run_rows(m, t->data, NULL, x, y, rows, cols, NULL, 0u);
 }
 
 /* Top-k selection with the container tie rule (tie -> lower id).
@@ -1196,6 +1277,238 @@ static void moe_top_k(float *logits, uint32_t n, uint32_t k,
         sel[done++] = (uint32_t)best;
         logits[(size_t)best] = -INFINITY; /* remove */
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* P1.1 (round 24): worker pool - row-parallel mat-vec                */
+/* ------------------------------------------------------------------ */
+
+/* One worker's task = a ROW RANGE, each row computed with the exact
+ * serial arithmetic (source-order F32 accumulator). When W is set
+ * the task is an F32 mat-vec; otherwise a Q4_0 in-kernel-dequant
+ * mat-vec, where the row scratch is PRIVATE per worker (the Q4_0
+ * decode is a per-element exact operation, so concurrent rows on
+ * private scratch produce identical bytes). A worker is created and
+ * joined per mat-vec; it is always idle when the next one starts. */
+struct moe_worker {
+    pthread_t tid;
+    const float *W;          /* F32 weights (rows*cols)         */
+    const uint8_t *Wq;       /* Q4_0 payload (rows*row_bytes)   */
+    const float *x;
+    float *y;
+    uint32_t r0, r1, cols;   /* row range [r0, r1), row length  */
+    size_t row_bytes;        /* Q4_0 only                       */
+    float *scratch;          /* Q4_0 only, PRIVATE per worker   */
+};
+
+/* The worker body. For a single worker this IS the legacy serial
+ * loop - bit-identical (the pool is never created for n = 1). */
+static void *moe_worker_main(void *arg)
+{
+    struct moe_worker *w = (struct moe_worker *)arg;
+    if (w->W) {
+        for (uint32_t i = w->r0; i < w->r1; i++) {
+            const float *row = w->W + (size_t)i * w->cols;
+            float acc = 0.0f;
+            for (uint32_t j = 0; j < w->cols; j++)
+                acc += row[j] * w->x[j];
+            w->y[i] = acc;
+        }
+    } else {
+        for (uint32_t i = w->r0; i < w->r1; i++) {
+            float acc = 0.0f;
+            q40_row_dequant(w->Wq + (size_t)i * w->row_bytes,
+                            w->scratch, w->cols);
+            for (uint32_t j = 0; j < w->cols; j++)
+                acc += w->scratch[j] * w->x[j];
+            w->y[i] = acc;
+        }
+    }
+    return NULL;
+}
+
+/* Run one mat-vec over all its rows. Serial when there is no pool or
+ * the matrix has fewer than 8 rows (below that, pthread overhead
+ * dominates the gain - the threshold does not affect the RESULT,
+ * only the path). Determinism: every row is computed by exactly one
+ * worker with the exact serial summation, so the output is
+ * bit-identical to the serial kernel for ANY pool size (contract in
+ * include/hydra_moe.h; pinned by the parity test). */
+static void moe_run_rows(hydra_moe_t *m, const float *W,
+                         const uint8_t *Wq, const float *x, float *y,
+                         uint32_t rows, uint32_t cols,
+                         float *shared_scratch, size_t row_bytes)
+{
+    if (!m->workers || rows < 8u) {
+        if (Wq)
+            moe_matvec_q40(Wq, x, y, rows, cols, shared_scratch);
+        else
+            moe_matvec(W, x, y, rows, cols);
+        return;
+    }
+    const uint32_t n = m->n_threads;
+    for (uint32_t w = 0; w < n; w++) {
+        struct moe_worker *wk = &m->workers[w];
+        wk->W = W;
+        wk->Wq = Wq;
+        wk->x = x;
+        wk->y = y;
+        wk->r0 = (uint32_t)(((size_t)rows * w) / n);
+        wk->r1 = (uint32_t)(((size_t)rows * (w + 1u)) / n);
+        wk->cols = cols;
+        wk->row_bytes = row_bytes;
+    }
+    int created = 0;
+    for (uint32_t w = 0; w < n; w++) {
+        if (pthread_create(&m->workers[w].tid, NULL, moe_worker_main,
+                           &m->workers[w]) != 0) {
+            fprintf(stderr, "[MoE] worker %u could not be created; "
+                     "this mat-vec is re-run serially\n", (unsigned)w);
+            break;
+        }
+        created = (int)w + 1;
+    }
+    for (int w = 0; w < created; w++)
+        pthread_join(m->workers[w].tid, NULL);
+    if (created < (int)n) {
+        /* A row range went uncomputed - the partial result is
+         * unreliable. Recompute ALL rows serially (loud above); the
+         * result is bit-identical to a pool run. */
+        if (Wq)
+            moe_matvec_q40(Wq, x, y, rows, cols, shared_scratch);
+        else
+            moe_matvec(W, x, y, rows, cols);
+    }
+}
+
+static int moe_pool_create(hydra_moe_t *m, uint32_t n)
+{
+    long onl = sysconf(_SC_NPROCESSORS_ONLN);
+    if (onl < 1) onl = 1;
+    if ((long)n > onl) {
+        fprintf(stderr, "[MoE] thread count %u exceeds the online CPU "
+                 "count (%ld); clamping down to %ld\n",
+                 (unsigned)n, onl, onl);
+        n = (uint32_t)onl;
+    }
+    struct moe_worker *w = (struct moe_worker *)calloc(n, sizeof *w);
+    if (!w) return -9;
+    for (uint32_t i = 0; i < n; i++) {
+        if (m->q4_scratch_width > 0u) {
+            w[i].scratch = (float *)malloc((size_t)m->q4_scratch_width
+                                           * sizeof(float));
+            if (!w[i].scratch) {
+                for (uint32_t j = 0; j < i; j++) free(w[j].scratch);
+                free(w);
+                return -9;
+            }
+        }
+    }
+    m->workers = w;
+    m->n_threads = n;
+    fprintf(stderr, "[MoE] thread pool: %u workers (row-parallel; "
+             "results are bit-identical to the serial run)\n",
+            (unsigned)n);
+    return 0;
+}
+
+static void moe_pool_destroy(hydra_moe_t *m)
+{
+    if (!m->workers) return;
+    for (uint32_t i = 0; i < m->n_threads; i++)
+        free(m->workers[i].scratch);
+    free(m->workers);
+    m->workers = NULL;
+    m->n_threads = 1;
+}
+
+int hydra_moe_set_threads(hydra_moe_t *m, uint32_t n)
+{
+    if (!m || !m->container_open) return -1;
+    moe_pool_destroy(m);
+    if (n <= 1u) return 0; /* the exact legacy serial path */
+    return moe_pool_create(m, n);
+}
+
+uint32_t hydra_moe_thread_count(const hydra_moe_t *m)
+{
+    return (m && m->container_open) ? m->n_threads : 1u;
+}
+
+/* ------------------------------------------------------------------ */
+/* P1.5 (round 24): expert payload LRU cache (read-only optimization) */
+/* ------------------------------------------------------------------ */
+
+/* Expert payload lookup through the LRU (or the container stream
+ * when the cache is disabled). It ALWAYS delivers the payload in
+ * m->expert_scratch - exactly like the legacy pread. The compute
+ * never reads the cache slots directly, which is what makes
+ * cache-on / cache-off bit-identical by construction.
+ *
+ * Eviction: the entry with the LOWEST access sequence (the
+ * cache_seq 0 marks an empty slot; sequences are strictly
+ * increasing, so no ties). Deterministic for a deterministic
+ * access order. */
+static int moe_expert_read(hydra_moe_t *m, uint32_t l, uint32_t eid,
+                           const hydra2_expert_entry_t *ee)
+{
+    if (m->ecache_cap == 0u) {
+        return (hydra2_read_expert(&m->container, ee,
+                                   m->expert_scratch, ee->length)
+                == HYDRA2_OK) ? 0 : -2;
+    }
+    const size_t payload = m->expert_bytes;
+    const uint64_t key = ((uint64_t)l << 32) | (uint64_t)eid;
+    uint32_t slot = UINT32_MAX, empty = UINT32_MAX;
+    for (uint32_t s = 0; s < m->ecache_cap; s++) {
+        if (m->ecache_seq[s] == 0u) {
+            if (empty == UINT32_MAX) empty = s;
+            continue;
+        }
+        const uint64_t k = ((uint64_t)m->ecache_layer[s] << 32) |
+                           (uint64_t)m->ecache_eid[s];
+        if (k == key) { slot = s; break; }
+    }
+    if (slot == UINT32_MAX) {
+        if (empty == UINT32_MAX) {
+            uint64_t best_seq = UINT64_MAX;
+            for (uint32_t s = 0; s < m->ecache_cap; s++)
+                if (m->ecache_seq[s] < best_seq) {
+                    best_seq = m->ecache_seq[s];
+                    empty = s;
+                }
+        }
+        if (hydra2_read_expert(&m->container, ee,
+                               m->expert_scratch, ee->length) != HYDRA2_OK)
+            return -2;
+        memcpy(m->expert_cache + (size_t)empty * payload,
+               m->expert_scratch, payload);
+        m->ecache_layer[empty] = l;
+        m->ecache_eid[empty] = eid;
+        m->ecache_seq[empty] = ++m->ecache_next_seq;
+        m->ecache_misses++;
+    } else {
+        memcpy(m->expert_scratch,
+               m->expert_cache + (size_t)slot * payload, payload);
+        m->ecache_seq[slot] = ++m->ecache_next_seq;
+        m->ecache_hits++;
+    }
+    return 0;
+}
+
+uint64_t hydra_moe_expert_cache_hits(const hydra_moe_t *m)
+{
+    return m ? m->ecache_hits : 0u;
+}
+
+uint64_t hydra_moe_expert_cache_misses(const hydra_moe_t *m)
+{
+    return m ? m->ecache_misses : 0u;
+}
+
+uint32_t hydra_moe_expert_cache_capacity(const hydra_moe_t *m)
+{
+    return m ? m->ecache_cap : 0u;
 }
 
 int hydra_moe_forward(hydra_moe_t *m, uint32_t token_in,
@@ -1266,9 +1579,9 @@ int hydra_moe_forward(hydra_moe_t *m, uint32_t token_in,
         if (hydra_rmsnorm(h, L->attn_norm.data, dim, 1e-6f, a) != 0) {
             rc = -16; goto done;
         }
-        moe_mv(&L->attn_q, a, q, dim, dim, m->q4_scratch);
-        moe_mv(&L->attn_k, a, k, nkv * hd, dim, m->q4_scratch);
-        moe_mv(&L->attn_v, a, v, nkv * hd, dim, m->q4_scratch);
+        moe_mv(m, &L->attn_q, a, q, dim, dim, m->q4_scratch);
+        moe_mv(m, &L->attn_k, a, k, nkv * hd, dim, m->q4_scratch);
+        moe_mv(m, &L->attn_v, a, v, nkv * hd, dim, m->q4_scratch);
 
         /* RoPE per head */
         for (uint32_t i = 0; i < nh; i++)
@@ -1346,7 +1659,7 @@ int hydra_moe_forward(hydra_moe_t *m, uint32_t token_in,
         }
 
         /* residual: h += attn_o * co */
-        moe_mv(&L->attn_o, co, exp, dim, dim, m->q4_scratch);
+        moe_mv(m, &L->attn_o, co, exp, dim, dim, m->q4_scratch);
         for (uint32_t i = 0; i < dim; i++) h[i] += exp[i];
 
         /* append the CURRENT token's k/v (after attention, so the
@@ -1361,7 +1674,8 @@ int hydra_moe_forward(hydra_moe_t *m, uint32_t token_in,
         if (hydra_rmsnorm(h, L->ffn_norm.data, dim, 1e-6f, b) != 0) {
             rc = -16; goto done;
         }
-        moe_mv(&L->router, b, rlog, c->experts_per_layer, dim, m->q4_scratch);
+        moe_mv(m, &L->router, b, rlog, c->experts_per_layer, dim,
+               m->q4_scratch);
         for (uint32_t i = 0; i < c->experts_per_layer; i++) {
             if (MOE_NAN_CHECK(rlog[i])) { rc = -16; goto done; }
         }
@@ -1395,8 +1709,10 @@ int hydra_moe_forward(hydra_moe_t *m, uint32_t token_in,
             if (hydra2_find_expert(&m->container, l, eid, &ee) != HYDRA2_OK) {
                 rc = -2; goto done;
             }
-            if (hydra2_read_expert(&m->container, ee,
-                                   m->expert_scratch, ee->length) != HYDRA2_OK) {
+            /* P1.5: the payload arrives through the LRU (or the
+             * stream when the cache is disabled) - always into
+             * expert_scratch, the compute below is unchanged. */
+            if (moe_expert_read(m, l, eid, ee) != 0) {
                 rc = -2; goto done;
             }
             const float *gate = NULL, *up = NULL, *down = NULL;
@@ -1412,30 +1728,34 @@ int hydra_moe_forward(hydra_moe_t *m, uint32_t token_in,
                 gate = m->expert_f32buf;
                 up   = m->expert_f32buf + (size_t)inter * dim;
                 down = m->expert_f32buf + (size_t)2 * inter * dim;
-                moe_matvec(gate, b, gl, inter, dim);
-                moe_matvec(up, b, ul, inter, dim);
+                moe_run_rows(m, gate, NULL, b, gl, inter, dim, NULL, 0u);
+                moe_run_rows(m, up, NULL, b, ul, inter, dim, NULL, 0u);
             } else if (m->cfg.expert_layout == 2) {
                 /* Q4_0 expert (round 16): the blob is the raw
                  * [gate][up][down] block payloads (inter*dim elements
                  * each, 18 bytes per 32 values); the in-kernel dequant
                  * keeps the resident bytes 4-bit. */
                 sub = (size_t)inter * dim * 18u / 32u;
-                moe_matvec_q40(m->expert_scratch, b, gl,
-                               inter, dim, m->q4_scratch);
-                moe_matvec_q40(m->expert_scratch + sub, b, ul,
-                               inter, dim, m->q4_scratch);
+                /* row_bytes is PER ROW (cols * 18/32) - `sub` is the
+                 * whole sub-matrix (rows * row_bytes). */
+                const size_t q4r = (size_t)dim * 18u / 32u;
+                moe_run_rows(m, NULL, m->expert_scratch, b, gl,
+                             inter, dim, m->q4_scratch, q4r);
+                moe_run_rows(m, NULL, m->expert_scratch + sub, b, ul,
+                             inter, dim, m->q4_scratch, q4r);
             } else {
                 /* F32 expert: the scratch buffer holds the expert's raw
-                 * float32 bytes (pread'd above). The buffer is a malloc
-                 * allocation (4-byte aligned) and the payload is F32 by
-                 * format contract, so the float view is well defined. */
+                 * float32 bytes (delivered above via the LRU/stream).
+                 * The buffer is a malloc allocation (4-byte aligned)
+                 * and the payload is F32 by format contract, so the
+                 * float view is well defined. */
                 const float *ef =
                     (const float *)m->expert_scratch; // cppcheck-suppress invalidPointerCast
                 gate = ef;
                 up   = ef + (size_t)inter * dim;
                 down = ef + (size_t)2 * inter * dim;
-                moe_matvec(gate, b, gl, inter, dim);
-                moe_matvec(up, b, ul, inter, dim);
+                moe_run_rows(m, gate, NULL, b, gl, inter, dim, NULL, 0u);
+                moe_run_rows(m, up, NULL, b, ul, inter, dim, NULL, 0u);
             }
             /* swiglu (local loop: no 4096 cap) */
             for (uint32_t j = 0; j < inter; j++) {
@@ -1446,10 +1766,11 @@ int hydra_moe_forward(hydra_moe_t *m, uint32_t token_in,
             float *eout = (float *)malloc((size_t)dim * sizeof(float));
             if (!eout) { rc = -1; goto done; }
             if (m->cfg.expert_layout == 2)
-                moe_matvec_q40(m->expert_scratch + 2 * sub, hh, eout,
-                               dim, inter, m->q4_scratch);
+                moe_run_rows(m, NULL, m->expert_scratch + 2 * sub, hh,
+                             eout, dim, inter, m->q4_scratch,
+                             (size_t)inter * 18u / 32u);
             else
-                moe_matvec(down, hh, eout, dim, inter);
+                moe_run_rows(m, down, NULL, hh, eout, dim, inter, NULL, 0u);
             float w = wts[i];
             for (uint32_t j = 0; j < dim; j++)
                 exp[j] += w * eout[j];
@@ -1463,7 +1784,7 @@ int hydra_moe_forward(hydra_moe_t *m, uint32_t token_in,
         rc = -16; goto done;
     }
     const moe_tensor_t *Wt = m->has_lm_head ? &m->lm_head : &m->embed;
-    moe_mv(Wt, outf, logits_out, c->vocab_size, dim, m->q4_scratch);
+    moe_mv(m, Wt, outf, logits_out, c->vocab_size, dim, m->q4_scratch);
     for (uint32_t t = 0; t < c->vocab_size; t++) {
         if (MOE_NAN_CHECK(logits_out[t])) { rc = -16; goto done; }
     }
