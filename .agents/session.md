@@ -2617,3 +2617,117 @@ skill (security-scan/Dependabot triage note).
   change (package.json + package-lock.json + the .agents docs) sits on
   the same branch; it is committed locally and will go out with the P1
   PR (or its own, once #96 merges and main syncs per R39).
+
+### Push + PR (after owner "alles zusammen" directive)
+
+- PR #96 was merged 2026-12-04T21:21Z (owner action between turns);
+  origin/main advanced 83a3582 -> b859c80, 324fd0b now in main.
+- R39 sync: `git merge origin/main` into the SAME branch (5eb91e3) —
+  clean, EMPTY tree diff (main's content was already in the branch;
+  the #96 merge was a merge commit, not a squash, so 324fd0b stayed an
+  ancestor).
+- Re-ran the full local gate on the final merged tree: `make test-run`
+  **exit 0**, hydra-moe **275/0** (P1 sections present in the log: pool
+  clamp 8->2/64->2, expert-cache budget honored exactly, the -10 refusal,
+  set_threads edges).
+- Pushed the branch; opened **PR #97** (base main, head
+  arena/18c6ce18-bestai): ONE PR with everything — P1 (481b09d) +
+  cross-spawn 7.1.2 security pin (1945004) + R41. 17 files, +1492/-74.
+  1745004 is the security-fix commit; the two extra commits are the R39
+  sync merges.
+
+### NEW finding: main is RED on the #96 merge (pre-existing P0 bug)
+
+- Standing monitor: main CI run 47427780050 on b859c80 = FAILURE
+  (2026-12-04T21:21Z). Failing jobs: **neon-test** + **build-test
+  (ubuntu-latest)**; build-test (macos-latest) PASSED.
+- Signature (annotations, logs blob-blocked): the ccache proof step
+  fails — `ccache intercepted no compile`, `Cacheable calls: 0 / 2`,
+  `Uncacheable calls: 2 / 2`, `Hits: 0`. The `cc`/`gcc` wrapper (the
+  $HOME/bin symlinks + GITHUB_PATH prepend from #96) IS on the PATH
+  (ccache saw 2 calls) but marks both probe compiles UNCACHEABLE on
+  ubuntu-26.04 — so the intercept check (tools/ccache_intercept_check.sh)
+  sees 0 cacheable calls and fails.
+- This is the #96 P0 ccache fix failing on its FIRST main run
+  (build-test/neon are main-only, skipped on the PR tier, so the proof
+  was never validated on a real main run before). NOT caused by P1.
+- Consequence: #97 (based on main, unchanged ci.yml) will ALSO produce a
+  red main run on merge. Merging #97 does NOT turn main green.
+- Not locally reproducible: this sandbox has no apt / ccache 4.x, so the
+  ubuntu-26.04 runner behaviour can't be reproduced here; a fix would be
+  iterative over CI. Awaiting owner decision on scope (fix now vs separate
+  PR vs diagnose-only).
+
+### ccache main-rot FIXED + merged (2026-12-04 ~21:57Z)
+
+**Root cause (R41, web-verified):** ccache < 4.14.4 mis-identifies the
+compiler when the compiler path is itself a symlink to ccache (its release
+notes: "Fixed compiler identification when ccache is used as a launcher
+and the compiler path is itself a symlink or hard link to ccache"). Our
+#96 setup used exactly that masquerade ($HOME/bin/{cc,gcc} -> ccache via
+GITHUB_PATH prepend), so on ubuntu-26.04 (apt ccache predates 4.14.4) every
+probe compile was marked UNCACHEABLE (Cacheable 0/2, Hits 0). macos-latest
+passed only because brew ccache is already >= 4.14.4.
+  Sources: ccache 4.14.4 release notes; ccache-on-GitHub-Actions guide
+  (prefix/launcher method for hand-written Makefiles).
+
+**Fix (commit 586c297, ci.yml only):**
+- Dropped the masquerade symlinks; use the launcher/prefix method
+  (`ccache cc -c ...`) in BOTH neon-test and build-test probes.
+- `ccache --set-config compiler_check content` + `base_dir
+  $GITHUB_WORKSPACE` so the cache key is stable across runner-image
+  rebuilds (the actual P0 cross-run speed-up, not just interception).
+- Added CCACHE_DEBUG / `ccache -p` / resolved-compiler diagnostics to the
+  proof step so any future runner failure names the exact uncacheable
+  reason (R41/R25).
+- Note: monolithic `make` targets are whole-program links (no single `-c`
+  object) that ccache never caches anyway; sanitizer rebuilds are
+  multiple-source (`-o` + >1 .c) and uncacheable by design. So removing
+  the symlinks loses NO real caching.
+
+**Decision (Owner, ask_user):** "merge #97 now" - land ccache fix + P1 +
+security in ONE merge (R17 Owner-Merge).
+**Merged:** PR #97 -> main, merge commit 570c9ae, 2026-12-04T21:57:26Z,
+mergedBy JONIMONI09. origin/main b859c80 -> 570c9ae.
+
+**VALIDATION PENDING:** the main-only legs (neon-test + build-test/ubuntu)
+run on the push-to-main CI (runs 47433569763 / 47433569292, in_progress).
+The ccache-proof step is the early gate: if it shows a cache HIT the fix
+works and main goes green; if it fails it now emits the exact uncacheable
+reason for a precise follow-up. Monitor 4f6a18c7 tracks the outcome.
+
+### 570c9ae REGRESSION: first fix broke the proof on ALL platforms (21:58Z)
+
+- main run 47433569763: neon-test (ubuntu) "Install ccache (host build)"
+  = failure; build-test (ubuntu + macos) "Install ccache + prove the
+  wrapper intercepts" = failure. macOS PASSED before the fix
+  (47427780050) and regressed. Annotations showed ONLY "Process completed
+  with exit code 1" - none of the ::error::[ccache-diag] lines - so the
+  step died at a set -e line BEFORE the intercept check (before my diag
+  block). New lines common to all platforms: the two `ccache --set-config`
+  calls + `ccache cc -c`.
+- Sandbox cannot read the runner log blob (blob.core.windows.net is off
+  the network allowlist -> EOF; `gh run view --log` redirects to Azure).
+  Check-run annotations ARE readable via the API using the explicit repo
+  path `repos/JONIMONI09/Hydra-stone/check-runs/<id>/annotations`.
+- R41 web-verified: `compiler_check content` + `base_dir` are VALID
+  ccache 4.x keys/values (ccache manual) - so it is a RUNTIME failure of
+  one of the new/changed lines, not a syntax error. Which one is unknown
+  without the log -> the fix below makes it self-diagnosing.
+
+### SELF-DIAGNOSING fix (on top of 570c9ae; PR #98)
+
+Both neon-test + build-test ccache steps rewritten so ANY failing command
+emits ::error::[cc-diag] naming the exact command + ccache version + how
+`cc` resolves + active config, then exits (annotations are the only
+readable channel). Also:
+- Launcher made bulletproof: resolve the compiler to an ABSOLUTE path
+  (cc -> gcc -> clang) and call `ccache "$CC_BIN" -c ...` so ccache never
+  guesses from a bare name/PATH.
+- The two `--set-config` (compiler_check content, base_dir) are now
+  NON-FATAL warnings: they tune cross-run hit rate, are NOT required to
+  intercept, so a failure there must not block the proof.
+- Intercept check (the hard gate) unchanged; on no-hit it captures the
+  exact uncacheable reason via CCACHE_DEBUG.
+- Validated locally: both run bodies pass `bash -n`; no masquerade
+  symlink leftovers; step boundaries clean.

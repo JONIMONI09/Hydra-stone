@@ -261,48 +261,69 @@ jobs:
           # Self-contained: this runs BEFORE the cross-compiler step that
           # does the apt-get update, so it must update the lists itself or
           # the install can fail on a fresh runner ("Unable to locate").
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ccache
-          ccache --version | head -1
+          #
+          # SELF-DIAGNOSING (R25/R41): the sandbox cannot read the runner's
+          # log blob (Azure is off the network allowlist), so the ONLY
+          # channel back is check-run annotations. Every command that could
+          # fail emits ::error::[cc-diag] naming the exact command + ccache
+          # version + how `cc` resolves + the active config, then exits.
+          # (The 570c9ae run died at a set -e line BEFORE the intercept
+          # check with NO annotations - this changes that.)
+          cc_diag() {
+            echo "::error::[cc-diag] FAILED: $1"
+            if command -v ccache >/dev/null 2>&1; then
+              ccache --version 2>/dev/null | head -1 | sed 's/^/::error::[cc-diag] ccache: /'
+              ccache -p 2>/dev/null | sed 's/^/::notice::[cc-diag] cfg: /' | head -15
+            else
+              echo "::error::[cc-diag] ccache is NOT on PATH after the install step"
+            fi
+            echo "::error::[cc-diag] cc -> '$(command -v cc 2>/dev/null || echo MISSING)' -> '$(readlink -f "$(command -v cc 2>/dev/null)" 2>/dev/null || echo ?)'"
+            echo "::error::[cc-diag] cc --version: $(cc --version 2>&1 | head -1)"
+            echo "::error::[cc-diag] ccache cc --version: $(ccache cc --version 2>&1 | head -1)"
+            exit 1
+          }
+          sudo apt-get update -qq             || cc_diag "apt-get update"
+          sudo apt-get install -y -qq ccache  || cc_diag "apt-get install ccache"
+          ccache --version 2>&1 | head -1
           # Compiler LAUNCHER (prefix) method, NOT the masquerade symlink:
           # ccache before 4.14.4 mis-identifies the compiler when the
           # compiler path is itself a symlink to ccache, so it marks every
-          # compile UNCACHEABLE (Cacheable 0/2) - the ubuntu-26.04 main-run
-          # failure 47427780050. Passing the compiler explicitly ("ccache
-          # cc") sidesteps that identification path entirely, on any ccache
-          # 4.x. (R41: verified against the ccache 4.14.4 release notes and
-          # the ccache-on-GitHub-Actions guide.) The monolithic `make`
-          # targets are whole-program links (no single `-c` object), which
-          # ccache never caches regardless, so dropping the symlinks does
-          # not lose any real caching.
-          # Cross-run cache stability (the actual P0 speed-up): hash the
-          # compiler by content, not mtime (a rebuilt runner image ships a
-          # byte-identical compiler with a new mtime, which would otherwise
-          # make every run a miss), and rewrite workspace-absolute paths.
-          ccache --set-config compiler_check content
-          ccache --set-config base_dir "$GITHUB_WORKSPACE"
-          # Prove the interception (R25, same proof as build-test): the
-          # second probe compile must hit the cache. Without this the
-          # host build below could silently bypass ccache and the job
-          # would still be green.
+          # compile UNCACHEABLE (the ubuntu-26.04 failure 47427780050).
+          # "ccache <compiler>" sidesteps that on any ccache 4.x (R41:
+          # ccache 4.14.4 release notes + ccache-on-GitHub-Actions guide).
+          # Resolve the compiler to an ABSOLUTE path (cc -> gcc -> clang)
+          # so ccache never has to guess from a bare name or the PATH.
+          CC_BIN="$(command -v cc 2>/dev/null || command -v gcc 2>/dev/null || command -v clang 2>/dev/null)"
+          [ -n "$CC_BIN" ] || cc_diag "no C compiler found (tried cc, gcc, clang)"
+          # Cross-run cache stability is BEST-EFFORT (R41: compiler_check
+          # content + base_dir are valid keys/values per the ccache 4.x
+          # manual). A failure here is a NON-FATAL warning: these tune
+          # cross-run hit rate, they are NOT required to intercept, so they
+          # must not block the proof below.
+          ccache --set-config compiler_check content 2>/tmp/cc-sc1.txt \
+            || echo "::warning::[cc-diag] set-config compiler_check content NON-FATAL: $(head -1 /tmp/cc-sc1.txt 2>/dev/null)"
+          ccache --set-config base_dir "$GITHUB_WORKSPACE" 2>/tmp/cc-sc2.txt \
+            || echo "::warning::[cc-diag] set-config base_dir NON-FATAL: $(head -1 /tmp/cc-sc2.txt 2>/dev/null)"
+          # Prove the interception (R25): the second probe compile must HIT
+          # the cache. Without this the host build below could silently
+          # bypass ccache and the job would still be green.
           echo 'int probe(void){return 0;}' > /tmp/ccache-probe.c
-          ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
-          ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
-          ccache -s > /tmp/ccache-proof.txt
+          ccache "$CC_BIN" -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o || cc_diag "probe #1 (miss): ccache '$CC_BIN' -c"
+          ccache "$CC_BIN" -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o || cc_diag "probe #2 (must hit): ccache '$CC_BIN' -c"
+          ccache -s > /tmp/ccache-proof.txt || cc_diag "ccache -s (stats dump)"
           sed 's/^/::notice::[ccache-proof] /' /tmp/ccache-proof.txt
           if ! bash tools/ccache_intercept_check.sh /tmp/ccache-proof.txt; then
-            # Diagnostics (R41/R25): if it still fails on a runner, name the
-            # EXACT uncacheable reason (CCACHE_DEBUG), the ccache config, and
-            # the resolved compiler - so the follow-up fix is precise, not
-            # guessed.
+            # The probe ran but produced no HIT: capture the EXACT
+            # uncacheable reason (CCACHE_DEBUG) so the follow-up is precise
+            # (R41/R25).
             CCACHE_DEBUG=1 CCACHE_DEBUGFILE=/tmp/ccache-dbg.txt \
-              ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe-dbg.o 2>/dev/null || true
-            echo "::error::[ccache-diag] $(ccache --version | head -1)"
-            ccache -p 2>/dev/null | sed 's/^/::error::[ccache-diag] cfg: /'
-            echo "::error::[ccache-diag] cc -> $(readlink -f "$(command -v cc)" 2>/dev/null) ; $(cc --version 2>/dev/null | head -1)"
+              ccache "$CC_BIN" -c /tmp/ccache-probe.c -o /tmp/ccache-probe-dbg.o 2>/dev/null || true
+            echo "::error::[ccache-diag] $(ccache --version 2>/dev/null | head -1)"
+            ccache -p 2>/dev/null | sed 's/^/::notice::[ccache-diag] cfg: /'
+            echo "::error::[ccache-diag] cc -> '$(readlink -f "$(command -v cc)" 2>/dev/null)'"
             echo "::error::[ccache-diag] ---- CCACHE_DEBUG log (the uncacheable reason) ----"
             sed 's/^/::error::[ccache-diag] /' /tmp/ccache-dbg.txt 2>/dev/null | head -80
-            echo "::error::neon-test: ccache intercepted no compile (diagnostics above)"
+            echo "::error::neon-test: ccache intercepted no compile (stats + diagnostics above)"
             exit 1
           fi
 
@@ -529,53 +550,74 @@ jobs:
 
       - name: Install ccache + prove the wrapper intercepts
         run: |
+          # SELF-DIAGNOSING (R25/R41): the sandbox cannot read the runner's
+          # log blob (Azure is off the network allowlist), so the ONLY
+          # channel back is check-run annotations. Every command that could
+          # fail emits ::error::[cc-diag] naming the exact command + ccache
+          # version + how `cc` resolves + the active config, then exits.
+          # (The 570c9ae run died at a set -e line BEFORE the intercept
+          # check with NO annotations - this changes that. macOS was green
+          # before that run and regressed on it, so it is covered too.)
+          cc_diag() {
+            echo "::error::[cc-diag] FAILED: $1"
+            if command -v ccache >/dev/null 2>&1; then
+              ccache --version 2>/dev/null | head -1 | sed 's/^/::error::[cc-diag] ccache: /'
+              ccache -p 2>/dev/null | sed 's/^/::notice::[cc-diag] cfg: /' | head -15
+            else
+              echo "::error::[cc-diag] ccache is NOT on PATH after the install step"
+            fi
+            echo "::error::[cc-diag] cc -> '$(command -v cc 2>/dev/null || echo MISSING)' -> '$(readlink -f "$(command -v cc 2>/dev/null)" 2>/dev/null || echo ?)'"
+            echo "::error::[cc-diag] cc --version: $(cc --version 2>&1 | head -1)"
+            echo "::error::[cc-diag] ccache cc --version: $(ccache cc --version 2>&1 | head -1)"
+            exit 1
+          }
           if [ "${{ runner.os }}" = "macOS" ]; then
-            brew install --quiet ccache
+            brew install --quiet ccache || cc_diag "brew install ccache"
           else
-            sudo apt-get install -y -qq ccache
+            sudo apt-get install -y -qq ccache || cc_diag "apt-get install ccache"
           fi
-          ccache --version | head -1
+          ccache --version 2>&1 | head -1
           # Compiler LAUNCHER (prefix) method, NOT the masquerade symlink:
           # ccache before 4.14.4 mis-identifies the compiler when the
           # compiler path is itself a symlink to ccache, so it marks every
-          # compile UNCACHEABLE (Cacheable 0/2) - the ubuntu-26.04 main-run
-          # failure 47427780050 (macOS passed only because its brew ccache
-          # is newer). Passing the compiler explicitly ("ccache cc")
-          # sidesteps that identification path on any ccache 4.x. (R41:
-          # verified against the ccache 4.14.4 release notes and the
-          # ccache-on-GitHub-Actions guide.) The monolithic `make` targets
-          # are whole-program links (no single `-c` object), which ccache
-          # never caches regardless, so dropping the symlinks does not lose
-          # any real caching (the sanitizer rebuilds below fall back to the
-          # real compiler the same way).
-          # Cross-run cache stability (the actual P0 speed-up): hash the
-          # compiler by content, not mtime (a rebuilt runner image ships a
-          # byte-identical compiler with a new mtime, which would otherwise
-          # make every run a miss), and rewrite workspace-absolute paths.
-          ccache --set-config compiler_check content
-          ccache --set-config base_dir "$GITHUB_WORKSPACE"
-          # Prove the interception (R25 - a mechanism that cannot be
-          # proven to work is decoration): the probe compiles must land
-          # in ccache's stats. If ccache cannot cache the probe, this step
-          # fails loudly instead of silently not caching.
+          # compile UNCACHEABLE (the ubuntu-26.04 failure 47427780050;
+          # macOS passed only because its brew ccache is newer). "ccache
+          # <compiler>" sidesteps that on any ccache 4.x (R41: ccache 4.14.4
+          # release notes + ccache-on-GitHub-Actions guide). Resolve the
+          # compiler to an ABSOLUTE path (cc -> gcc -> clang) so ccache
+          # never has to guess from a bare name or the PATH.
+          CC_BIN="$(command -v cc 2>/dev/null || command -v gcc 2>/dev/null || command -v clang 2>/dev/null)"
+          [ -n "$CC_BIN" ] || cc_diag "no C compiler found (tried cc, gcc, clang)"
+          # Cross-run cache stability is BEST-EFFORT (R41: compiler_check
+          # content + base_dir are valid keys/values per the ccache 4.x
+          # manual). A failure here is a NON-FATAL warning: these tune
+          # cross-run hit rate, they are NOT required to intercept, so they
+          # must not block the proof below.
+          ccache --set-config compiler_check content 2>/tmp/cc-sc1.txt \
+            || echo "::warning::[cc-diag] set-config compiler_check content NON-FATAL: $(head -1 /tmp/cc-sc1.txt 2>/dev/null)"
+          ccache --set-config base_dir "$GITHUB_WORKSPACE" 2>/tmp/cc-sc2.txt \
+            || echo "::warning::[cc-diag] set-config base_dir NON-FATAL: $(head -1 /tmp/cc-sc2.txt 2>/dev/null)"
+          # Prove the interception (R25 - a mechanism that cannot be proven
+          # to work is decoration): the second probe compile must HIT the
+          # cache. If ccache cannot cache the probe, this step fails loudly
+          # instead of silently not caching.
           echo 'int probe(void){return 0;}' > /tmp/ccache-probe.c
-          ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
-          ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
-          ccache -s > /tmp/ccache-proof.txt
+          ccache "$CC_BIN" -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o || cc_diag "probe #1 (miss): ccache '$CC_BIN' -c"
+          ccache "$CC_BIN" -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o || cc_diag "probe #2 (must hit): ccache '$CC_BIN' -c"
+          ccache -s > /tmp/ccache-proof.txt || cc_diag "ccache -s (stats dump)"
           sed 's/^/::notice::[ccache-proof] /' /tmp/ccache-proof.txt
           if ! bash tools/ccache_intercept_check.sh /tmp/ccache-proof.txt; then
-            # Diagnostics (R41/R25): if it still fails on a runner, name the
-            # EXACT uncacheable reason (CCACHE_DEBUG), the ccache config, and
-            # the resolved compiler - so the follow-up fix is precise, not
-            # guessed.
+            # The probe ran but produced no HIT: capture the EXACT
+            # uncacheable reason (CCACHE_DEBUG) so the follow-up is precise
+            # (R41/R25).
             CCACHE_DEBUG=1 CCACHE_DEBUGFILE=/tmp/ccache-dbg.txt \
-              ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe-dbg.o 2>/dev/null || true
-            echo "::error::[ccache-diag] $(ccache --version | head -1)"
-            ccache -p 2>/dev/null | sed 's/^/::error::[ccache-diag] cfg: /'
-            echo "::error::[ccache-diag] cc -> $(readlink -f "$(command -v cc)" 2>/dev/null) ; $(cc --version 2>/dev/null | head -1)"
+              ccache "$CC_BIN" -c /tmp/ccache-probe.c -o /tmp/ccache-probe-dbg.o 2>/dev/null || true
+            echo "::error::[ccache-diag] $(ccache --version 2>/dev/null | head -1)"
+            ccache -p 2>/dev/null | sed 's/^/::notice::[ccache-diag] cfg: /'
+            echo "::error::[ccache-diag] cc -> '$(readlink -f "$(command -v cc)" 2>/dev/null)'"
             echo "::error::[ccache-diag] ---- CCACHE_DEBUG log (the uncacheable reason) ----"
             sed 's/^/::error::[ccache-diag] /' /tmp/ccache-dbg.txt 2>/dev/null | head -80
-            echo "::error::ccache intercepted no compile (diagnostics above)"
+            echo "::error::ccache intercepted no compile (stats + diagnostics above)"
             exit 1
           fi
 
