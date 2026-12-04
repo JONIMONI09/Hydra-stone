@@ -264,25 +264,45 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ccache
           ccache --version | head -1
-          # Route cc/gcc through ccache: a symlink named like the compiler
-          # makes ccache wrap the real binary (documented ccache usage).
-          # $GITHUB_PATH entries are PREPENDED to PATH, so $HOME/bin
-          # shadows /usr/bin on the runner.
-          mkdir -p "$HOME/bin"
-          ln -sf "$(command -v ccache)" "$HOME/bin/cc"
-          ln -sf "$(command -v ccache)" "$HOME/bin/gcc"
-          echo "$HOME/bin" >> "$GITHUB_PATH"
+          # Compiler LAUNCHER (prefix) method, NOT the masquerade symlink:
+          # ccache before 4.14.4 mis-identifies the compiler when the
+          # compiler path is itself a symlink to ccache, so it marks every
+          # compile UNCACHEABLE (Cacheable 0/2) - the ubuntu-26.04 main-run
+          # failure 47427780050. Passing the compiler explicitly ("ccache
+          # cc") sidesteps that identification path entirely, on any ccache
+          # 4.x. (R41: verified against the ccache 4.14.4 release notes and
+          # the ccache-on-GitHub-Actions guide.) The monolithic `make`
+          # targets are whole-program links (no single `-c` object), which
+          # ccache never caches regardless, so dropping the symlinks does
+          # not lose any real caching.
+          # Cross-run cache stability (the actual P0 speed-up): hash the
+          # compiler by content, not mtime (a rebuilt runner image ships a
+          # byte-identical compiler with a new mtime, which would otherwise
+          # make every run a miss), and rewrite workspace-absolute paths.
+          ccache --set-config compiler_check content
+          ccache --set-config base_dir "$GITHUB_WORKSPACE"
           # Prove the interception (R25, same proof as build-test): the
           # second probe compile must hit the cache. Without this the
           # host build below could silently bypass ccache and the job
           # would still be green.
           echo 'int probe(void){return 0;}' > /tmp/ccache-probe.c
-          cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
-          cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
+          ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
+          ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
           ccache -s > /tmp/ccache-proof.txt
           sed 's/^/::notice::[ccache-proof] /' /tmp/ccache-proof.txt
           if ! bash tools/ccache_intercept_check.sh /tmp/ccache-proof.txt; then
-            echo "::error::neon-test: ccache intercepted no compile (stats in the annotations above)"
+            # Diagnostics (R41/R25): if it still fails on a runner, name the
+            # EXACT uncacheable reason (CCACHE_DEBUG), the ccache config, and
+            # the resolved compiler - so the follow-up fix is precise, not
+            # guessed.
+            CCACHE_DEBUG=1 CCACHE_DEBUGFILE=/tmp/ccache-dbg.txt \
+              ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe-dbg.o 2>/dev/null || true
+            echo "::error::[ccache-diag] $(ccache --version | head -1)"
+            ccache -p 2>/dev/null | sed 's/^/::error::[ccache-diag] cfg: /'
+            echo "::error::[ccache-diag] cc -> $(readlink -f "$(command -v cc)" 2>/dev/null) ; $(cc --version 2>/dev/null | head -1)"
+            echo "::error::[ccache-diag] ---- CCACHE_DEBUG log (the uncacheable reason) ----"
+            sed 's/^/::error::[ccache-diag] /' /tmp/ccache-dbg.txt 2>/dev/null | head -80
+            echo "::error::neon-test: ccache intercepted no compile (diagnostics above)"
             exit 1
           fi
 
@@ -515,26 +535,47 @@ jobs:
             sudo apt-get install -y -qq ccache
           fi
           ccache --version | head -1
-          # Route cc/gcc through ccache: a symlink named like the compiler
-          # makes ccache wrap the real binary (documented ccache usage).
-          # $GITHUB_PATH entries are PREPENDED to PATH, so $HOME/bin
-          # shadows /usr/bin on both runners.
-          mkdir -p "$HOME/bin"
-          ln -sf "$(command -v ccache)" "$HOME/bin/cc"
-          ln -sf "$(command -v ccache)" "$HOME/bin/gcc"
-          echo "$HOME/bin" >> "$GITHUB_PATH"
+          # Compiler LAUNCHER (prefix) method, NOT the masquerade symlink:
+          # ccache before 4.14.4 mis-identifies the compiler when the
+          # compiler path is itself a symlink to ccache, so it marks every
+          # compile UNCACHEABLE (Cacheable 0/2) - the ubuntu-26.04 main-run
+          # failure 47427780050 (macOS passed only because its brew ccache
+          # is newer). Passing the compiler explicitly ("ccache cc")
+          # sidesteps that identification path on any ccache 4.x. (R41:
+          # verified against the ccache 4.14.4 release notes and the
+          # ccache-on-GitHub-Actions guide.) The monolithic `make` targets
+          # are whole-program links (no single `-c` object), which ccache
+          # never caches regardless, so dropping the symlinks does not lose
+          # any real caching (the sanitizer rebuilds below fall back to the
+          # real compiler the same way).
+          # Cross-run cache stability (the actual P0 speed-up): hash the
+          # compiler by content, not mtime (a rebuilt runner image ships a
+          # byte-identical compiler with a new mtime, which would otherwise
+          # make every run a miss), and rewrite workspace-absolute paths.
+          ccache --set-config compiler_check content
+          ccache --set-config base_dir "$GITHUB_WORKSPACE"
           # Prove the interception (R25 - a mechanism that cannot be
           # proven to work is decoration): the probe compiles must land
-          # in ccache's stats. If the wrapper is not in the compiler
-          # path, the stats stay untouched and this step fails loudly
-          # instead of silently not caching.
+          # in ccache's stats. If ccache cannot cache the probe, this step
+          # fails loudly instead of silently not caching.
           echo 'int probe(void){return 0;}' > /tmp/ccache-probe.c
-          cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
-          cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
+          ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
+          ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
           ccache -s > /tmp/ccache-proof.txt
           sed 's/^/::notice::[ccache-proof] /' /tmp/ccache-proof.txt
           if ! bash tools/ccache_intercept_check.sh /tmp/ccache-proof.txt; then
-            echo "::error::ccache intercepted no compile - the cc/gcc wrapper is not in the compiler path (stats in the annotations above)"
+            # Diagnostics (R41/R25): if it still fails on a runner, name the
+            # EXACT uncacheable reason (CCACHE_DEBUG), the ccache config, and
+            # the resolved compiler - so the follow-up fix is precise, not
+            # guessed.
+            CCACHE_DEBUG=1 CCACHE_DEBUGFILE=/tmp/ccache-dbg.txt \
+              ccache cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe-dbg.o 2>/dev/null || true
+            echo "::error::[ccache-diag] $(ccache --version | head -1)"
+            ccache -p 2>/dev/null | sed 's/^/::error::[ccache-diag] cfg: /'
+            echo "::error::[ccache-diag] cc -> $(readlink -f "$(command -v cc)" 2>/dev/null) ; $(cc --version 2>/dev/null | head -1)"
+            echo "::error::[ccache-diag] ---- CCACHE_DEBUG log (the uncacheable reason) ----"
+            sed 's/^/::error::[ccache-diag] /' /tmp/ccache-dbg.txt 2>/dev/null | head -80
+            echo "::error::ccache intercepted no compile (diagnostics above)"
             exit 1
           fi
 
