@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 /* Hydra-Stone CLI
@@ -51,6 +52,22 @@ static double now_ms(void)
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+/* P1.7: peak resident set size of THIS process. getrusage's ru_maxrss
+ * is kibibytes on Linux (the CI/desktop target) and bytes on macOS;
+ * the reported unit is "KiB" and the value is converted on the
+ * non-Linux branch. This is the process peak (model + KV + caches),
+ * the number the owner's acceptance wants next to the tokens/s. */
+static long long peak_rss_kib(void)
+{
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return -1;
+#ifdef __APPLE__
+    return (long long)((unsigned long long)ru.ru_maxrss + 1023ull) / 1024ull;
+#else
+    return (long long)ru.ru_maxrss;
+#endif
+}
+
 static void usage(const char *argv0, FILE *out)
 {
     fprintf(out, "Verwendung: %s <modell.hydra> [start_token] [steps] [--json] "
@@ -71,6 +88,10 @@ static void usage(const char *argv0, FILE *out)
     fprintf(out, "  --rep-penalty F  Wiederholungs-Strafe, >= 1.0 (Standard 1.0 = aus)\n");
     fprintf(out, "  --rep-window N   Fenster der Wiederholungs-Strafe in Tokens, 0..4096 (Standard 64)\n");
     fprintf(out, "  --seed N         RNG-Seed fuer den Sampler (Standard 0)\n");
+    fprintf(out, "  --threads N      CPU-Threads fuer das MoE-Forward (.hydra2; 1 = serial = Default;\n"
+                 "                   Ergebnis ist bit-identisch zu N = 1, beliebiger N)\n");
+    fprintf(out, "  --expert-cache MB  Expert-Cache-Budget in MiB (.hydra2; Default 256, 0 = aus;\n"
+                 "                   Ergebnis ist bit-identisch mit und ohne Cache)\n");
     fprintf(out, "  --help           Diese Hilfe anzeigen\n");
     fprintf(out, "\n");
     fprintf(out, "Beispiel: %s models/starter.hydra 123 32 --json\n", argv0);
@@ -603,6 +624,126 @@ static int file_is_hydra2(const char *path)
     return got == 8 && memcmp(head, HYDRA2_MAGIC_STR, HYDRA2_MAGIC_LEN) == 0;
 }
 
+/* P1.7 (round 24): --bench for .hydra2 MoE models. The v1 benchmark
+ * (run_benchmark above) is struct-state and cannot run this engine,
+ * so the MoE bench is its own loop: greedy decode of `steps` tokens
+ * from start_token, wall clock around the loop (the load is timed
+ * separately), the token stream in the JSON so a parity check can
+ * hash it, and the P1 stats (threads, expert cache, load_ms, peak
+ * RSS). The JSON is the machine-readable contract; the human lines
+ * go to stderr so stdout stays pure JSON. */
+static int run_moe_benchmark(const char *model_path, long start_token,
+                             long steps, uint32_t n_threads,
+                             uint64_t cache_mib)
+{
+    hydra_moe_t m;
+    const double t_load0 = now_ms();
+    int rc = hydra_moe_open_cached(model_path, &m, cache_mib);
+    if (rc != 0) {
+        fprintf(stderr, "[MoE] %s konnte nicht geoeffnet werden (rc=%d)\n",
+                model_path, rc);
+        return 1;
+    }
+    const double load_ms = now_ms() - t_load0;
+    hydra_moe_config_t cfg;
+    hydra_moe_config(&m, &cfg);
+    if (start_token >= (long)cfg.vocab_size)
+        start_token %= (long)cfg.vocab_size;
+    if (hydra_moe_set_threads(&m, n_threads) != 0) {
+        fprintf(stderr, "[MoE] Thread-Pool fehlgeschlagen (--threads %u)\n",
+                (unsigned)n_threads);
+        hydra_moe_close(&m);
+        return 1;
+    }
+    const uint32_t kvd = cfg.n_kv_heads * cfg.head_dim;
+    const uint32_t cap = cfg.kv_sink + cfg.kv_ring;
+    float *kv_k = NULL, *kv_v = NULL;
+    hydra_kv_cache_t *kvs = NULL;
+    float *logits = NULL;
+    uint32_t *tokens = NULL; /* all NULL up front: the oom path frees
+                                 whatever was allocated so far */
+    if (cfg.layers > 0) {
+        const size_t per = (size_t)cap * (size_t)kvd * sizeof(float);
+        kv_k = (float *)malloc(per * cfg.layers);
+        kv_v = (float *)malloc(per * cfg.layers);
+        kvs = (hydra_kv_cache_t *)calloc(cfg.layers,
+                                         sizeof(hydra_kv_cache_t));
+        if (!kv_k || !kv_v || !kvs) goto oom;
+        for (uint32_t l = 0; l < cfg.layers; ++l) {
+            if (hydra_kv_cache_init(&kvs[l],
+                    kv_k + (size_t)l * cap * kvd,
+                    kv_v + (size_t)l * cap * kvd,
+                    kvd, cap, cfg.kv_sink) != 0)
+                goto oom;
+        }
+    }
+    logits = (float *)malloc((size_t)cfg.vocab_size * sizeof(float));
+    if (!logits) goto oom;
+    tokens = (uint32_t *)malloc((size_t)steps * sizeof(uint32_t));
+    if (!tokens) goto oom;
+
+    int fail = 0;
+    uint32_t pos = 0;
+    uint32_t current = (uint32_t)start_token;
+    const double t0 = now_ms();
+    for (long st = 0; st < steps; ++st) {
+        if (hydra_moe_forward(&m, current, pos, logits, kvs) != 0) {
+            fail = 1;
+            break;
+        }
+        /* greedy guard: temperature 0 -> argmax, no RNG consumed */
+        if (hydra_moe_sample(logits, cfg.vocab_size, &current,
+                             0.0, 0.0, 1.0, 0, NULL,
+                             (uint64_t[1]){0x9E3779B97F4A7C15ull}) != 0) {
+            fail = 1;
+            break;
+        }
+        tokens[st] = current;
+        ++pos;
+    }
+    const double elapsed = now_ms() - t0;
+    if (fail) {
+        fprintf(stderr, "[MoE] Benchmark fehlgeschlagen\n");
+        rc = 1;
+        goto done;
+    }
+    fprintf(stderr, "[MoE] bench: %ld Tokens in %.3f ms "
+             "(%.3f Tokens/s, %u Threads)\n",
+            steps, elapsed, steps ? (double)steps / (elapsed / 1000.0) : 0.0,
+            (unsigned)hydra_moe_thread_count(&m));
+    printf("{\"mode\":\"moe-bench\",\"model\":\"%s\",\"start_token\":%ld,"
+           "\"steps\":%ld,\"elapsed_ms\":%.3f,"
+           "\"tokens_per_s\":%.3f,\"load_ms\":%.3f,"
+           "\"peak_rss_kib\":%lld,\"threads\":%u,"
+           "\"expert_cache\":{\"budget_mib\":%llu,\"capacity\":%u,"
+           "\"hits\":%llu,\"misses\":%llu},"
+           "\"tokens\":[",
+           model_path, start_token, steps, elapsed,
+           steps ? (double)steps / (elapsed / 1000.0) : 0.0,
+           load_ms, peak_rss_kib(),
+           (unsigned)hydra_moe_thread_count(&m),
+           (unsigned long long)cache_mib,
+           (unsigned)hydra_moe_expert_cache_capacity(&m),
+           (unsigned long long)hydra_moe_expert_cache_hits(&m),
+           (unsigned long long)hydra_moe_expert_cache_misses(&m));
+    for (long st = 0; st < steps; ++st)
+        printf("%s%u", st ? "," : "", (unsigned)tokens[st]);
+    printf("]}\n");
+    rc = 0;
+done:
+    free(tokens);
+    free(logits);
+    free(kv_k);
+    free(kv_v);
+    free(kvs);
+    hydra_moe_close(&m);
+    return rc;
+oom:
+    fprintf(stderr, "[MoE] Benchmark: Speicherfehler\n");
+    rc = 1;
+    goto done;
+}
+
 /* Run a .hydra2 model through the MoE engine with the CLI's existing
  * contract: prompt prefill (not printed), `steps` generated tokens,
  * greedy by default, the v1-v4 sampler flags mapped onto the REAL
@@ -610,24 +751,38 @@ static int file_is_hydra2(const char *path)
  * no meaning for the F32 path and is announced, not applied.
  * text_prompt (M4): non-NULL when --text-prompt was given; the text is
  * BPE-encoded with the model's embedded vocabulary and replaces the
- * token prompt. */
+ * token prompt. n_threads (P1.1): the worker pool size, 1 = the exact
+ * legacy serial path; the result is bit-identical for any value.
+ * cache_mib (P1.5): the expert payload LRU budget, 0 = off. */
 static int run_moe_file(const char *model_path, long start_token, long steps,
                         int json_mode, int fast_mode,
                         uint16_t *prompt, size_t prompt_n,
                         const char *text_prompt,
                         double temperature, double min_p,
                         double rep_penalty, uint32_t penalty_window,
-                        uint64_t rng_seed, int sampler_set)
+                        uint64_t rng_seed, int sampler_set,
+                        uint32_t n_threads, uint64_t cache_mib)
 {
     hydra_moe_t m;
-    int rc = hydra_moe_open(model_path, &m);
+    const double t_load0 = now_ms();
+    int rc = hydra_moe_open_cached(model_path, &m, cache_mib);
     if (rc != 0) {
         fprintf(stderr, "[MoE] %s konnte nicht zum Inferieren geoeffnet werden (rc=%d)\n",
                 model_path, rc);
         return 1;
     }
+    const double load_ms = now_ms() - t_load0;
     hydra_moe_config_t cfg;
     hydra_moe_config(&m, &cfg);
+
+    /* P1.1: the pool is created BEFORE the first forward (the CLI
+     * contract). n_threads 1 keeps the exact legacy path. */
+    if (hydra_moe_set_threads(&m, n_threads) != 0) {
+        fprintf(stderr, "[MoE] Thread-Pool konnte nicht aufgebaut werden "
+                        "(--threads %u)\n", (unsigned)n_threads);
+        hydra_moe_close(&m);
+        return 1;
+    }
 
     if (fast_mode) {
         fprintf(stderr,
@@ -802,16 +957,37 @@ static int run_moe_file(const char *model_path, long start_token, long steps,
      * DECODED text, not only token ids - the decoder exists
      * (hydra_moe_decode_token) but the CLI never called it, so users
      * saw "10 5 10 5 ..." and had to guess the vocabulary. Only when
-     * the model carries an embedded vocabulary; a token without a
-     * string (should not happen) is skipped, not fatal. */
+     * the model carries an embedded vocabulary.
+     *
+     * Round-24 fix (P1.9, owner report 2026-12-04): the per-append
+     * NUL separator (`out_text[out_len++] = 0`) made out_text
+     * "tok0\0tok1\0..." - every NUL-terminated consumer (printf("%s")
+     * below, json_print_string in the JSON branch) stopped at the
+     * FIRST token, so [Text-out] showed only the first decoded token
+     * no matter how many tokens were generated. The token strings are
+     * now concatenated WITHOUT a separator (BPE token strings tile the
+     * source text exactly) and the buffer is NUL-terminated once,
+     * after the loop. A failed decode is counted and reported loudly
+     * (first skip position + token id) instead of the old silent
+     * `continue` (P1.9a): a dropped token must never masquerade as a
+     * short model output. */
     char *out_text = (char *)malloc(256);
     size_t out_cap = out_text ? 256u : 0u, out_len = 0;
+    size_t decode_skipped = 0, first_skip = 0;
+    int have_first_skip = 0;
     if (hydra_moe_has_vocab(&m)) {
         char tbuf[1024];
         for (long st = 0; st < steps; ++st) {
             const int tl = hydra_moe_decode_token(&m, tokens[st], tbuf,
                                                   (uint32_t)sizeof tbuf);
-            if (tl < 0) continue;
+            if (tl < 0) {
+                ++decode_skipped;
+                if (!have_first_skip) {
+                    first_skip = (size_t)st;
+                    have_first_skip = 1;
+                }
+                continue;
+            }
             while (out_len + (size_t)tl + 1u > out_cap) {
                 const size_t nc = out_cap ? out_cap * 2u : 256u;
                 char *nb = (char *)realloc(out_text, nc);
@@ -819,12 +995,16 @@ static int run_moe_file(const char *model_path, long start_token, long steps,
                 out_text = nb;
                 out_cap = nc;
             }
-            if (out_len + (size_t)tl + 1u > out_cap) break;
+            if (out_len + (size_t)tl + 1u > out_cap) {
+                fprintf(stderr,
+                        "[MoE] [Text-out]: Dekodierung abgebrochen - kein "
+                        "Speicher fuer weitere Zeichen\n");
+                break;
+            }
             memcpy(out_text + out_len, tbuf, (size_t)tl);
             out_len += (size_t)tl;
-            out_text[out_len++] = 0;
         }
-        if (out_len > 0) out_text[out_len - 1] = 0;
+        if (out_text) out_text[out_len] = 0;
     }
 
     if (json_mode) {
@@ -833,12 +1013,23 @@ static int run_moe_file(const char *model_path, long start_token, long steps,
             printf("%s%u", st ? "," : "", (unsigned)tokens[st]);
         printf("],\"dim\":%u,\"vocab\":%u,\"layers\":%u,\"top_k\":%u,"
                "\"n_heads\":%u,\"n_kv_heads\":%u,\"head_dim\":%u,"
-               "\"inter\":%u,\n",
+               "\"inter\":%u,"
+               "\"threads\":%u,\"expert_cache\":{\"budget_mib\":%llu,"
+               "\"capacity\":%u,\"hits\":%llu,\"misses\":%llu},"
+               "\"load_ms\":%.3f,\"peak_rss_kib\":%lld,\n",
                cfg.dim, cfg.vocab_size, cfg.layers, cfg.top_k,
-               cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.inter);
+               cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.inter,
+               (unsigned)hydra_moe_thread_count(&m),
+               (unsigned long long)cache_mib,
+               (unsigned)hydra_moe_expert_cache_capacity(&m),
+               (unsigned long long)hydra_moe_expert_cache_hits(&m),
+               (unsigned long long)hydra_moe_expert_cache_misses(&m),
+               load_ms, peak_rss_kib());
         printf("\"start_token\":%u,\"steps\":%ld,\"elapsed_ms\":%.3f,"
+               "\"tokens_per_s\":%.3f,"
                "\"prompt\":[",
-               (unsigned)start_token, steps, elapsed);
+               (unsigned)start_token, steps, elapsed,
+               steps ? (double)steps / (elapsed / 1000.0) : 0.0);
         for (size_t p = 0; p < prompt_n; ++p)
             printf("%s%u", p ? "," : "", (unsigned)prompt[p]);
         printf("]");
@@ -850,7 +1041,8 @@ static int run_moe_file(const char *model_path, long start_token, long steps,
         if (hydra_moe_has_vocab(&m)) {
             printf(",\"generated_text\":\"");
             json_print_string(out_len ? out_text : "");
-            printf("\"");
+            printf("\",\"text_decoded\":%zu,\"text_skipped\":%zu",
+                   (size_t)(steps - (long)decode_skipped), decode_skipped);
         }
         printf(",\"sampler\":{\"temperature\":%.4g,\"min_p\":%.4g,"
                "\"repetition_penalty\":%.4g,\"penalty_window\":%u,"
@@ -873,13 +1065,29 @@ static int run_moe_file(const char *model_path, long start_token, long steps,
                    (unsigned long long)rng_seed,
                    sampling_enabled ? "" : " (greedy guard aktiv)");
         }
+        if (n_threads > 1)
+            printf("[Threads]: %u (Ergebnis bit-identisch zu 1 Thread)\n",
+                   (unsigned)hydra_moe_thread_count(&m));
+        if (cache_mib > 0)
+            printf("[Expert-Cache]: %llu MiB Budget, %u Slots, %llu Treffer / %llu Verfehlungen\n",
+                   (unsigned long long)cache_mib,
+                   (unsigned)hydra_moe_expert_cache_capacity(&m),
+                   (unsigned long long)hydra_moe_expert_cache_hits(&m),
+                   (unsigned long long)hydra_moe_expert_cache_misses(&m));
         printf("[Tokens]: ");
         for (long st = 0; st < steps; ++st) printf("%u ", (unsigned)tokens[st]);
         printf("\n");
-        if (hydra_moe_has_vocab(&m))
+        if (hydra_moe_has_vocab(&m)) {
+            if (decode_skipped > 0)
+                printf("[Text-out]: WARNUNG: %zu von %ld Token dekodiert "
+                       "(erster Drop am Index %zu, Token id %u)\n",
+                       (size_t)(steps - (long)decode_skipped), steps,
+                       first_skip, (unsigned)tokens[first_skip]);
             printf("[Text-out]: %s\n", out_len ? out_text : "");
-        printf("[Timing]: %.3f ms gesamt, %.3f ms/Token\n",
-               elapsed, steps ? elapsed / (double)steps : 0.0);
+        }
+        printf("[Timing]: %.3f ms gesamt, %.3f ms/Token, Ladezeit %.3f ms, Peak-RSS %lld KiB\n",
+               elapsed, steps ? elapsed / (double)steps : 0.0,
+               load_ms, peak_rss_kib());
     }
 
     free(out_text);
@@ -898,9 +1106,19 @@ int main(int argc, char **argv)
     int inspect_mode = 0;
     int bench_mode = 0;
     long bench_steps = 10000;
+    int bench_steps_set = 0;
     uint16_t prompt[MAX_PROMPT];
     size_t prompt_n = 0;
     const char *text_prompt = NULL;
+
+    /* P1 (round 24): MoE scaling knobs. n_threads 1 = the exact legacy
+     * serial path (no pool). The expert cache default is 256 MiB
+     * (owner decision 2026-12-04) - the cache is a read-only
+     * optimization and is bit-identical on/off, so the default flag
+     * stream stays identical to the pre-cache CLI (I1). */
+    uint32_t n_threads = 1;
+    uint64_t cache_mib = 256;
+    int cache_set = 0;
 
     /* Sampler: defaults are the greedy guard (temperature 0, min_p 0),
      * so a plain invocation is bit-identical to the pre-sampling CLI.
@@ -982,8 +1200,31 @@ int main(int argc, char **argv)
                     fprintf(stderr, "[Hydra] --bench erwartet eine positive Ganzzahl\n");
                     return 1;
                 }
+                bench_steps_set = 1;
                 ++i;
             }
+        } else if (strcmp(argv[i], "--threads") == 0) {
+            long v;
+            if (i + 1 >= argc || parse_long_arg(argv[i + 1], &v) != 0 ||
+                v < 1 || v > 128) {
+                fprintf(stderr,
+                        "[Hydra] --threads erwartet eine Ganzzahl 1..128\n");
+                return 1;
+            }
+            n_threads = (uint32_t)v;
+            ++i;
+        } else if (strcmp(argv[i], "--expert-cache") == 0) {
+            long v;
+            if (i + 1 >= argc || parse_long_arg(argv[i + 1], &v) != 0 ||
+                v < 0 || v > 65536) {
+                fprintf(stderr,
+                        "[Hydra] --expert-cache erwartet ein MiB-Budget "
+                        "0..65536 (0 = aus)\n");
+                return 1;
+            }
+            cache_mib = (uint64_t)v;
+            cache_set = 1;
+            ++i;
         } else if (strcmp(argv[i], "--text-prompt") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
                 fprintf(stderr, "[Hydra] --text-prompt braucht einen Text\n");
@@ -1092,12 +1333,29 @@ int main(int argc, char **argv)
      * the two formats share nothing at runtime. The v1-v4 path below
      * is the pre-round-12 code, untouched. */
     if (file_is_hydra2(model_path)) {
+        if (bench_mode) {
+            /* P1.7: the MoE bench is its own loop (the v1 benchmark
+             * drives the structural state, this engine produces real
+             * logits). The default step count is smaller than the v1
+             * default: a dense MoE step is orders of magnitude more
+             * expensive, and 10000 steps would not finish. */
+            const long moe_bench_steps = bench_steps_set ? bench_steps : 100;
+            return run_moe_benchmark(model_path, start_token,
+                                     moe_bench_steps, n_threads, cache_mib);
+        }
         return run_moe_file(model_path, start_token, steps, json_mode,
                             fast_mode, prompt, prompt_n, text_prompt,
                             sampler.temperature, sampler.min_p,
                             sampler.repetition_penalty,
                             sampler.penalty_window,
-                            (uint64_t)sampler.rng_seed, sampler_set);
+                            (uint64_t)sampler.rng_seed, sampler_set,
+                            n_threads, cache_mib);
+    }
+
+    if (n_threads > 1 || cache_set) {
+        fprintf(stderr,
+                "[Hydra] Hinweis: --threads/--expert-cache gelten nur fuer "
+                ".hydra2-Modelle und werden bei v1-Dateien ignoriert\n");
     }
 
     HydraEngine engine;

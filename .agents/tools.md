@@ -8,7 +8,7 @@
 > (R3). A stale capability inventory is how agents waste turns on tools
 > that do not exist or block on commands the harness kills.
 >
-> Last updated: 2026-12-04 (round 24) — created on owner request.
+> Last updated: 2026-12-04 (round 25) — CI status monitor + P1 CLI knobs.
 
 ## Platform
 
@@ -74,7 +74,20 @@
   plus the repo's own `tools/*.sh` gates.
 - **NO cron daemon** (`cron`/`crond`/`crontab` absent — verified 2026-12-04):
   periodic/background jobs = `start_process` processes (R36). The repo's
-  "cron job" for CI monitoring is `tools/ci_run_watch.sh`.
+  CI "cron jobs" (R36): `tools/ci_status_watch.sh` (STANDING status
+  monitor — 30 s polls, keeps `/tmp/ci-status-latest.md` fresh + appends
+  one line per poll to `/tmp/ci-status.log`; start it ONCE per session
+  segment, it never blocks) and `tools/ci_run_watch.sh <run_id>`
+  (single-run deadline monitor — exits when ONE run settles; the
+  phase-acceptance evidence tool).
+- **CLI knobs added in P1 (round 25, `.hydra2`/MoE only):**
+  `--threads N` (1 = no pool, bit-identical; clamped to CPU count) and
+  `--expert-cache MB` (default 256, 0 = off, budget < 1 payload = loud
+  `-10`); `--bench [N]` now runs a MoE benchmark for `.hydra2` files
+  (tokens/s, load_ms, peak RSS, threads, cache stats, token stream in
+  JSON). The new `--json` fields: `threads`, `expert_cache{budget_mib,
+  capacity, hits, misses}`, `load_ms`, `peak_rss_kib`, `tokens_per_s`
+  (plus `text_decoded`/`text_skipped` with a vocab, P1.9).
 - **NO apt** (installing system packages is blocked — R32/`Environment.md`).
 
 ## Operating rules derived from this inventory
@@ -91,3 +104,13 @@
    paths (committed, R1/R2) — `/tmp` is for ephemeral scratch only.
 4. If this inventory disagrees with reality: trust reality, log the
    mismatch in `errors.md` (R3), fix this file (R37).
+5. **After an owner merge: sync THIS branch, never a new one** (R39):
+   `git fetch origin main` + `git merge --ff-only origin/main` (or a
+   real `git merge` when the branch carries commits after the last main
+   merge / the PR was squash-merged), verify
+   `git rev-list --count origin/main..HEAD`, restart the standing
+   monitor. Uncommitted phase work survives (commit it first if main
+   touches those files).
+6. **No idle turns** (R40): while CI is still running, do the Linear
+   check / doc refresh / next-step preparation — then collect at the
+   next check-in. "Waiting" is not a work item.

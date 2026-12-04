@@ -11,12 +11,12 @@
 # place.
 #
 # Usage: tools/make_moe_fixtures.sh <base>
-#   Generates the nine .hydra2 fixtures under <base>{,-t64,-t128,
-#   -t64-lg,-nv,-at64,-gqa,-q4,-q4f32} and PRINTS their paths, in the
-#   exact order tests/test_hydra_moe.c expects them as argv[1..9]
-#   (F32, ternary S64, ternary S128, ternary S64 large, no-vocab F32,
-#   attention-ternary S64, GQA n_heads 4 / n_kv_heads 2, Q4_0,
-#   Q4-same-shape F32).
+#   Generates the ten .hydra2 fixtures under <base>{,-t64,-t128,
+#   -t64-lg,-nv,-at64,-gqa,-q4,-q4f32,-lg} and PRINTS their paths,
+#   in the exact order tests/test_hydra_moe.c expects them as
+#   argv[1..10] (F32, ternary S64, ternary S128, ternary S64 large,
+#   no-vocab F32, attention-ternary S64, GQA n_heads 4 / n_kv_heads 2,
+#   Q4_0, Q4-same-shape F32, large-F32).
 set -eu
 
 case "${1:-}" in
@@ -38,5 +38,10 @@ python3 tools/make_model.py "$P-gqa.hydra2"  --moe-full --layers 2 --n-heads 4 -
 # same-shape F32 fixture it is cross-checked against
 python3 tools/make_model.py "$P-q4.hydra2"   --moe-full --layers 2 --dim 64 --n-heads 2 --head-dim 32 --inter 64 --experts 4 --top-k 2 --moe-q4
 python3 tools/make_model.py "$P-q4f32.hydra2" --moe-full --layers 2 --dim 64 --n-heads 2 --head-dim 32 --inter 64 --experts 4 --top-k 2
+# round 24 (P1.5): large F32 fixture - one expert payload is
+# 3 * inter * dim * 4 = 3 MiB, bigger than the smallest possible
+# cache budget (1 MiB), so the loud-budget-refusal (-10) is testable
+# against a REAL file.
+python3 tools/make_model.py "$P-lg.hydra2" --moe-full --layers 1 --experts 4 --top-k 2 --dim 256 --n-heads 8 --head-dim 32 --inter 1024
 
-echo "$P.hydra2" "$P-t64.hydra2" "$P-t128.hydra2" "$P-t64-lg.hydra2" "$P-nv.hydra2" "$P-at64.hydra2" "$P-gqa.hydra2" "$P-q4.hydra2" "$P-q4f32.hydra2"
+echo "$P.hydra2" "$P-t64.hydra2" "$P-t128.hydra2" "$P-t64-lg.hydra2" "$P-nv.hydra2" "$P-at64.hydra2" "$P-gqa.hydra2" "$P-q4.hydra2" "$P-q4f32.hydra2" "$P-lg.hydra2"

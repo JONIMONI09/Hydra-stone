@@ -3,6 +3,36 @@
 > Every error gets an entry immediately, with symptom, cause, fix and
 > prevention. Newest entries at the top.
 
+## 2026-12-04 (round 25, P1) — the Q4_0 pool path read one byte past the expert blob (segfault, threads > 1)
+
+- **Symptom:** `hydra-run .hydra2-moefix-q4.hydra2 42 16 --json
+  --threads 2` segfaulted (exit 139) after printing the pool
+  banner; `--threads 1` and all F32/ternary fixtures were fine.
+  ASan (`-fsanitize=address`) pinpointed a 1-byte READ past the end
+  of the 6912-byte expert sub-matrix, in `q40_row_dequant` from
+  `moe_worker_main`.
+- **Cause:** `moe_run_rows()` takes a `row_bytes` argument (the byte
+  size of ONE row). For Q4_0 the per-row size is `cols * 18 / 32`
+  (each 32-value block is 18 bytes). The three expert call sites
+  passed `sub = inter * dim * 18 / 32` — the WHOLE sub-matrix
+  (rows * row_bytes) — so worker `i` read at `i * (rows*row_bytes)`
+  and overflowed the blob for any `i >= 1`. The SERIAL path was
+  unaffected because `moe_matvec_q40` computes its own per-row
+  `row_bytes` internally — which is exactly why only the new
+  threads > 1 path crashed.
+- **Fix:** pass the per-row size at the three expert sites
+  (`dim*18/32` for gate/up, `inter*18/32` for the down projection);
+  the `sub` value is still used for the `[gate][up][down]` offsets.
+  Re-verified: ASan clean, CLI parity 54/54, Q4_0 stream runs at
+  1/2/4 threads.
+- **Prevention:** when a helper gains a size argument that a
+  different helper already derives internally, the caller must
+  compute it the SAME way (per-row, not per-matrix). A new
+  multithreaded path that only runs at `threads > 1` is invisible to
+  the 1-thread test runs — so the parity matrix (1/2/4/8 x cache
+  on/off, all fixtures, R21) is what catches it, and it caught it
+  (the Q4_0 leg of `test_moe_p1_thread_parity` would have failed).
+
 ## 2026-12-04 (round 24, P0) — the ccache proof grepped the 3.x stats format; a main-only proof step had never executed
 
 - **Symptom:** first main run after the P0 merge (47418109596): BOTH

@@ -98,6 +98,7 @@ static const char *g_at64path;    /* argv[6]: moe-full --moe-attn-ternary 64
                                       paired F32 .scale tensors)          */
 static const char *g_gqapath;     /* argv[7]: GQA fixture (n_heads 4, n_kv_heads 2, dim 16) */
 static const char *g_q4path;      /* argv[8]: Q4_0 fixture (--moe-q4, round 16) */
+static const char *g_lgpath;      /* argv[10]: large F32 fixture (3 MiB expert payload, P1.5) */
 static const char *g_q4f32path;   /* argv[9]: same shape, F32 (visibility)   */
 
 static void make_dirs(void)
@@ -1846,6 +1847,175 @@ static void test_moe_q4_pin(void)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* P1 (round 24): thread pool (P1.1) + expert cache (P1.5)            */
+/* ------------------------------------------------------------------ */
+
+/* The same greedy stream as run_greedy_stream, but with the P1
+ * options: n_threads (1 = NO pool at all) and cache_mib (0 = no
+ * cache). The parity tests compare every combination bit-for-bit
+ * against the (1, 0) reference - the owner's acceptance
+ * "Stream-Hash = 1-Core-Wert". */
+static int run_greedy_stream_mt(const char *path, uint32_t start,
+                                uint64_t rng, uint32_t steps,
+                                uint32_t n_threads, uint64_t cache_mib,
+                                uint32_t *out,
+                                uint64_t *hits, uint64_t *misses,
+                                uint32_t *cap_out)
+{
+    hydra_moe_t m;
+    if (hydra_moe_open_cached(path, &m, cache_mib) != 0) return -1;
+    hydra_moe_config_t c;
+    if (hydra_moe_config(&m, &c) != 0) { hydra_moe_close(&m); return -1; }
+    if (hydra_moe_set_threads(&m, n_threads) != 0) {
+        hydra_moe_close(&m);
+        return -1;
+    }
+    const uint32_t cap = c.kv_sink + c.kv_ring;
+    const uint32_t kvd = c.n_kv_heads * c.head_dim;
+    hydra_kv_cache_t *kvs = 0; float **ks = 0, **vs = 0;
+    if (kv_set_alloc(c.layers, cap, kvd, c.kv_sink, &kvs, &ks, &vs) != 0) {
+        hydra_moe_close(&m);
+        return -1;
+    }
+    float *lo = (float *)malloc((size_t)c.vocab_size * sizeof(float));
+    if (!lo) {
+        kv_set_free(kvs, ks, vs, c.layers);
+        hydra_moe_close(&m);
+        return -1;
+    }
+    int rc = 0;
+    uint32_t tok = start;
+    for (uint32_t i = 0; i < steps; i++) {
+        if (hydra_moe_forward(&m, tok, i, lo, kvs) != 0) { rc = -2; break; }
+        if (hydra_moe_sample(lo, c.vocab_size, &tok, 0.0, 1.0, 1.0, 0,
+                             NULL, &rng) != 0) { rc = -3; break; }
+        out[i] = tok;
+    }
+    if (hits) *hits = hydra_moe_expert_cache_hits(&m);
+    if (misses) *misses = hydra_moe_expert_cache_misses(&m);
+    if (cap_out) *cap_out = hydra_moe_expert_cache_capacity(&m);
+    kv_set_free(kvs, ks, vs, c.layers);
+    free(lo);
+    hydra_moe_close(&m);
+    return rc;
+}
+
+static void test_moe_p1_thread_parity(void)
+{
+    section("P1.1 thread pool: stream + logits parity (1/2/4/8 threads)");
+    const char *paths[3] = { g_fixpath, g_q4path, g_gqapath };
+    for (int f = 0; f < 3; f++) {
+        uint32_t ref[32], alt[32];
+        CHECK(run_greedy_stream_mt(paths[f], 5, 42, 32, 1, 0, ref,
+                                   0, 0, 0) == 0,
+              "reference stream (1 thread, no cache)");
+        /* every combination must be bit-identical to the reference -
+         * cache on/off AND any thread count (the pool clamps to the
+         * online CPU count; the identity must hold after clamping). */
+        const uint32_t combos[5][2] = { {2, 0}, {4, 0}, {2, 256},
+                                        {4, 256}, {8, 256} };
+        for (int k = 0; k < 5; k++) {
+            CHECK(run_greedy_stream_mt(paths[f], 5, 42, 32,
+                                       combos[k][0], combos[k][1], alt,
+                                       0, 0, 0) == 0,
+                  "alt stream runs");
+            CHECK(memcmp(ref, alt, sizeof ref) == 0,
+                  "token stream bit-identical across threads/cache");
+        }
+    }
+    /* The LOGITS themselves must be bit-identical (tokens are a lossy
+     * view): one forward, 1 thread vs 2 threads + cache, on the Q4_0
+     * fixture (rows 64 >= pool threshold; F32 trunk AND Q4_0 expert
+     * mat-vecs exercise the pool). */
+    {
+        hydra_moe_t a, b;
+        float *la = 0, *lb = 0;
+        hydra_moe_config_t c;
+        CHECK(hydra_moe_open_cached(g_q4path, &a, 0) == 0, "open A (serial)");
+        CHECK(hydra_moe_open_cached(g_q4path, &b, 256) == 0,
+              "open B (2 threads + cache)");
+        hydra_moe_config(&a, &c);
+        CHECK(hydra_moe_set_threads(&b, 2) == 0, "set 2 threads on B");
+        la = (float *)malloc((size_t)c.vocab_size * sizeof(float));
+        lb = (float *)malloc((size_t)c.vocab_size * sizeof(float));
+        if (la && lb) {
+            CHECK(hydra_moe_forward(&a, 5, 0, la, NULL) == 0, "forward A");
+            CHECK(hydra_moe_forward(&b, 5, 0, lb, NULL) == 0, "forward B");
+            CHECK(memcmp(la, lb, (size_t)c.vocab_size * sizeof(float)) == 0,
+                  "logits bit-identical (1 thread vs 2 threads + cache)");
+        }
+        free(la);
+        free(lb);
+        hydra_moe_close(&a);
+        hydra_moe_close(&b);
+    }
+}
+
+static void test_moe_p1_expert_cache(void)
+{
+    section("P1.5 expert cache: stats + bit-identity");
+    uint32_t ref[32], alt[32];
+    uint64_t hits = 99, misses = 99;
+    uint32_t cap = 99;
+    CHECK(run_greedy_stream_mt(g_fixpath, 5, 42, 32, 1, 0, ref,
+                               0, 0, 0) == 0,
+          "reference stream (cache off)");
+    CHECK(run_greedy_stream_mt(g_fixpath, 5, 42, 32, 1, 256, alt,
+                               &hits, &misses, &cap) == 0,
+          "stream with the 256 MiB cache budget");
+    CHECK(cap > 0, "capacity is positive with a budget");
+    CHECK(misses > 0, "cold experts miss at least once");
+    CHECK(hits > 0, "repeated experts hit the cache");
+    CHECK(memcmp(ref, alt, sizeof ref) == 0,
+          "stream bit-identical with the cache on");
+    /* the cache must be INACTIVE (all counters 0) without a budget */
+    uint64_t h2 = 99, m2 = 99;
+    uint32_t c2 = 99;
+    CHECK(run_greedy_stream_mt(g_fixpath, 5, 42, 32, 1, 0, alt,
+                               &h2, &m2, &c2) == 0,
+          "stream with a 0 budget");
+    CHECK(c2 == 0 && h2 == 0 && m2 == 0, "0 budget => cache disabled");
+}
+
+static void test_moe_p1_cache_refusal(void)
+{
+    section("P1.5 expert cache: loud budget refusal (-10)");
+    if (!g_lgpath) {
+        CHECK(0, "large fixture missing (argv[10])");
+        return;
+    }
+    /* The large fixture's expert payload is 3 * inter * dim * 4 =
+     * 3 MiB - the 1 MiB budget cannot hold a single expert, so the
+     * open must refuse LOUDLY (-10), never silently downgrade. */
+    hydra_moe_t m;
+    CHECK(hydra_moe_open_cached(g_lgpath, &m, 1) == -10,
+          "a budget below one expert payload is refused -10");
+    CHECK(hydra_moe_open_cached(g_lgpath, &m, 4) == 0,
+          "a 4 MiB budget opens");
+    CHECK(hydra_moe_expert_cache_capacity(&m) == 1,
+          "a 4 MiB budget holds EXACTLY one 3 MiB expert slot");
+    hydra_moe_close(&m);
+}
+
+static void test_moe_p1_threads_edges(void)
+{
+    section("P1.1 thread pool: set_threads edge cases");
+    hydra_moe_t m;
+    memset(&m, 0, sizeof m);
+    CHECK(hydra_moe_set_threads(&m, 4) == -1, "closed handle is refused");
+    CHECK(hydra_moe_open_cached(g_fixpath, &m, 0) == 0, "open for edges");
+    CHECK(hydra_moe_thread_count(&m) == 1, "fresh open is serial");
+    CHECK(hydra_moe_set_threads(&m, 2) == 0, "set 2");
+    CHECK(hydra_moe_thread_count(&m) >= 1 &&
+          hydra_moe_thread_count(&m) <= 2, "clamped to the CPU count");
+    CHECK(hydra_moe_set_threads(&m, 1) == 0, "back to 1");
+    CHECK(hydra_moe_thread_count(&m) == 1, "serial again (no pool)");
+    CHECK(hydra_moe_set_threads(&m, 64) == 0, "set 64 (clamps down)");
+    CHECK(hydra_moe_thread_count(&m) >= 1, "some workers exist");
+    hydra_moe_close(&m);
+}
+
 int main(int argc, char **argv)
 {
     make_dirs();
@@ -1858,6 +2028,7 @@ int main(int argc, char **argv)
     if (argc > 7) g_gqapath = argv[7];
     if (argc > 8) g_q4path = argv[8];
     if (argc > 9) g_q4f32path = argv[9];
+    if (argc > 10) g_lgpath = argv[10];
     if (!g_fixpath || !g_t64path || !g_t128path || !g_t64lgpath ||
         !g_nvpath || !g_at64path || !g_gqapath || !g_q4path ||
         !g_q4f32path) {
@@ -1893,6 +2064,10 @@ int main(int argc, char **argv)
     test_moe_vocab_tamper();
     test_moe_attn_ternary();
     test_moe_shape_gqa();
+    test_moe_p1_thread_parity();
+    test_moe_p1_expert_cache();
+    test_moe_p1_cache_refusal();
+    test_moe_p1_threads_edges();
     printf("\n=== %d Tests, %d failures ===\n", g_tests, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
