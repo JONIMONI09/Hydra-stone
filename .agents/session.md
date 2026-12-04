@@ -2005,12 +2005,18 @@ FORMAT change — NOT this round. The issue's scoped fix (probe and
 conversion agree; big-vocab refused loudly) is implemented and
 tested; FORMAT-V2.md §3.2.3 now states the 16-bit domain explicitly.
 
-**Round 21 status: PR #93 OPEN, CI 100% (2026-12-04).**
-Commit `6bedbbc` pushed. CI: 17 pass / 4 skipping (GPU bench,
-build-test, neon-test, Android APK = the standing ARM-matrix skips) /
-0 fail; MERGEABLE/CLEAN. The web-lint job ran the full server suite
-("Server endpoints (node:test)" success = 63 tests incl. the two new
-issue-#92 checks). Linear: PRO-68 created (In Review, PR #93
-attached); PRO-66 description date corrected (2026-10-25 →
-2026-11-25) — the third of the three documented date fixes. Waiting
-on the owner's merge (owner merges, per protocol).
+**Round 21 status: PR #93 MERGED (2026-12-04, owner).**
+Merge commit `3536f40` (owner merge 2026-12-04T19:18:23Z); CI at
+merge 17 pass / 4 skipping (GPU bench, build-test, neon-test, Android
+APK = the standing ARM-matrix skips) / 0 fail. The web-lint job ran
+the full server suite ("Server endpoints (node:test)" success = 63
+tests incl. the two new issue-#92 checks). Linear: PRO-68 → Done
+(PR #93 attached); PRO-66 description date corrected (2026-10-25 →
+2026-11-25) — the third of the three documented date fixes.
+Note: after the merge the platform reset the session branch to the
+declared base commit `4b9e075` with the worktree preserved as
+uncommitted changes and the remote branch deleted; the worktree was
+verified byte-identical to the PR head `bb8eeb6` (temp-index diff,
+0 differing files) before `git reset --hard` to the PR head
+(fetched via `pull/93/head`) and re-push — no work lost, the branch
+now equals the merged state.
