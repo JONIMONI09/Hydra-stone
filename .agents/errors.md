@@ -3,6 +3,33 @@
 > Every error gets an entry immediately, with symptom, cause, fix and
 > prevention. Newest entries at the top.
 
+## 2026-12-04 (round 23, P0) — setup-python's pip cache rejects a non-standard lockfile name (`requirements-ci.txt`)
+
+- **Symptom:** PR #95 first push (run 47412605146): `python-lint` and
+  `ai-threat-scan` failed within 5–10 s at the `setup-python` step,
+  before any linter ran. Every other job in the lint tier passed.
+- **Cause:** `actions/setup-python@v5` with `cache: pip` searches for a
+  lockfile matching exactly `**/requirements.txt` or
+  `**/pyproject.toml`. The new pin file was named
+  `requirements-ci.txt` (a descriptive name), which does not match —
+  the cache step failed with "No file ... matched to
+  [**/requirements.txt or **/pyproject.toml], make sure you have
+  checked out the target repository" and aborted the job. The local
+  venv verification (`pip install -r requirements-ci.txt`) cannot catch
+  this: it exercises pip, not the action's lockfile discovery.
+- **Fix:** renamed the file to `requirements.txt` (the repo's only
+  `requirements*.txt` / `pyproject.toml`, so no multiple-lockfile
+  conflict); updated the two `pip install -r` commands + comments in
+  lint.yml. The file header now carries a warning against renaming it
+  without re-checking the two CI jobs.
+- **Prevention:** when wiring `setup-python cache: pip`, the lockfile
+  must be named `requirements.txt` or `pyproject.toml` (or the action
+  must be replaced by a plain `actions/cache` with an explicit key).
+  Action-config failures of this class only surface in CI (the
+  lockfile search runs inside the action, not locally), so the first
+  push after such a change is the test — read the result via
+  check-run annotations when the log host is unreachable.
+
 ## 2026-12-04 (round 21) — undici's global pool hands a closed connection to the next request (EPIPE before the route) — the client-side remainder of the round-19 bug class
 
 - **Symptom:** the two new issue-#92 server tests (35 MiB and 0.5 MiB

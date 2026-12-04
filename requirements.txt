@@ -12,6 +12,12 @@
 # a version bump is an explicit, reviewed line, and the linters that run
 # on any given commit are the ones this file names.
 #
+# WHY THIS FILE NAME: actions/setup-python's `cache: pip` only matches a
+# lockfile named exactly `requirements.txt` (or `pyproject.toml`) - a
+# `requirements-ci.txt` name made the cache step fail with "No file ...
+# matched" (CI incident, run 47412605146, 2026-12-04). Do not rename
+# without re-checking the two CI jobs below.
+#
 # 2026-12-04: pins = the "latest" versions on that date (PLANNING.md
 # P0.1), so the first run with pins judges with the same tools CI used
 # the day before; verified locally against the current tools/ surface

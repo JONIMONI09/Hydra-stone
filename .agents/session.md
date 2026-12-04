@@ -2135,13 +2135,17 @@ the ID stream must stay bit-identical (I1/I3).
 
 ### P0 changes made this round (all reviewable in the PR)
 
-- [x] **P0.1 — pip cache + pinned lockfile.** New `requirements-ci.txt`
+- [x] **P0.1 — pip cache + pinned lockfile.** New `requirements.txt`
   (root) pins bandit 1.9.4, pyflakes 4.1.0, PyYAML 6.0.4 (= the "latest"
   versions fetched from PyPI on 2026-12-04, so today's verdicts are
   unchanged; pins make future runs deterministic). `lint.yml >
   python-lint` and `lint.yml > ai-threat-scan` now use
-  `setup-python` `cache: pip` + `pip install -r requirements-ci.txt`
+  `setup-python` `cache: pip` + `pip install -r requirements.txt`
   (was: unpinned `pip install <names>` every run).
+  **Naming:** the file had to be renamed `requirements-ci.txt` →
+  `requirements.txt` after the first CI round (setup-python's pip cache
+  only matches that exact lockfile name — see the CI incident note
+  below + errors.md).
 - [x] **P0.2 — ccache for the C builds.** `ci.yml > build-test`
   (ubuntu + macos legs): restore/install/save a `~/.cache/ccache` keyed
   on `hashFiles(Makefile, src/**, include/**, tests/**)`; `cc`/`gcc`
@@ -2190,10 +2194,31 @@ the ID stream must stay bit-identical (I1/I3).
 - [x] Formatter gates (P0.4): yamllint 0 findings, workflow_yaml_check
   ok, actionlint ok (all three logged above).
 - [x] Pinned-requirements proof (P0.1): fresh venv,
-  `pip install -r requirements-ci.txt` → bandit==1.9.4,
+  `pip install -r requirements.txt` → bandit==1.9.4,
   pyflakes==4.1.0, PyYAML==6.0.4 exactly; `pyflakes tools/` OK;
   `bandit -r tools/ --severity-level medium` → 0 medium+ issues
   (6439 LOC, 49 low = the standing triage).
+
+### CI round 1 (PR #95 first push, run 47412605146) — 2 fails, fixed
+
+- **Symptom:** `python-lint` and `ai-threat-scan` failed in 5–10 s at
+  the setup-python step (everything else in the lint tier passed).
+  Log host unreachable, so read via check-run annotations (the
+  repo-documented fallback): `No file ... matched to
+  [**/requirements.txt or **/pyproject.toml]`.
+- **Cause:** `actions/setup-python`'s `cache: pip` only matches a
+  lockfile named **exactly** `requirements.txt` (or `pyproject.toml`) —
+  `requirements-ci.txt` did not match, so the cache step errored before
+  the linters ran.
+- **Fix:** renamed the file to `requirements.txt` (verified it is the
+  only `requirements*.txt`/`pyproject.toml` in the repo, so no
+  multiple-lockfile conflict); updated the two install commands +
+  comments in lint.yml and this log; the file header now warns against
+  renaming it. errors.md entry added (R3).
+- **After fix:** all other lint-tier jobs already green on round 1
+  (lint, C lint, CodeQL ×2, Semgrep, Web console, Docs claim, ASan,
+  JNI ×2, Release config, llama-pin, Portability scan) — the fix only
+  re-runs the two affected jobs.
 - [x] AI threat scan: `--self-test` ok (31 rules), tree scan
   `--fail-on high` → VERDICT PASS (no new findings from the new files).
 - [x] R33 gate: `tools/session_start_check.sh` ok (this round's marker
