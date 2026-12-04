@@ -1,0 +1,21 @@
+# Pinned dependencies for the CI Python gates.
+#
+# Consumed by:
+#   lint.yml > python-lint   (pyflakes + bandit over tools/)
+#   lint.yml > ai-threat-scan (PyYAML + pyflakes + bandit over .subagents/)
+#
+# WHY PINS: both jobs used to run `pip install <names>` on every run,
+# which (a) re-downloads and re-resolves the wheels each time, and
+# (b) makes the gate non-deterministic - a new linter release with a new
+# check can turn CI red on a run nobody touched. Pinning the exact
+# versions fixes both: setup-python's `cache: pip` keys on this file, so
+# a version bump is an explicit, reviewed line, and the linters that run
+# on any given commit are the ones this file names.
+#
+# 2026-12-04: pins = the "latest" versions on that date (PLANNING.md
+# P0.1), so the first run with pins judges with the same tools CI used
+# the day before; verified locally against the current tools/ surface
+# (see .agents/session.md, round 23).
+bandit==1.9.4
+pyflakes==4.1.0
+PyYAML==6.0.4

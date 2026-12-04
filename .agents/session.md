@@ -2020,3 +2020,188 @@ verified byte-identical to the PR head `bb8eeb6` (temp-index diff,
 0 differing files) before `git reset --hard` to the PR head
 (fetched via `pull/93/head`) and re-push — no work lost, the branch
 now equals the merged state.
+
+## Round 2026-12-04 (round 22: GPU/MT/format upgrades — planning task, planning ONLY)
+
+**Session start (R33):** branch `arena/18c6ce18-bestai` (declared base
+`4b9e075`; post-PR-#94 state: `origin/main` = `d2b92a9`, branch fully
+merged, no open PRs). Read before anything else: AGENTS.md (full),
+CLAUDE.md, rules.md (R1–R35), user.md, session.md (current rounds),
+errors.md (top), Environment.md (full), docs/FORMAT-V2.md (full),
+docs/ARCHITECTURE.md, docs/LARGE-MODELS.md, README.md, CHANGELOG.md
+(head), Makefile, eslint.config.mjs, .agents/docs/ (gpu-feasibility,
+pr-gpu-feasibility, AI-THREAT-MODEL, HYDRA2-RESEARCH, RESEARCH headers),
+session-workflow + engine-ci-verify SKILL.md, tools/gguf_to_hydra2.py
+(full), src/hydra_moe.c (hot path ~1073–1487), src/main.c flags,
+ci.yml + lint.yml structure (cache audit), tools/docs_claim_check.sh
+(scope check for the new planning file).
+
+**Owner task (2026-12-04, planning ONLY — no code, no file edits until
+the joint plan is approved and the explicit GO is given):** strict
+5-step protocol: (1) read every .md in the repo + Makefile + eslint
+config, (2) web research (GPU backends for lightweight C99 inference,
+CPU multithreading, Q4_0/ternary kernels, safe SDK installation),
+(3) local inventory + `make test-run` baseline (must be 0 errors),
+(4) honest feasibility check against the C99/zero-dependency
+architecture without breaking tests or the mmap concept, (5) plan tool +
+questionnaire, then wait for the explicit GO.
+
+- [x] Step 1 — reading complete (all folders; the remaining optional
+  deep-dives — SESSION-ARCHIVE body, GGUF-IMPORT details, HYDRA2-RESEARCH
+  body — read only if the plan needs them; it did not).
+- [x] Step 2 — research (4 searches, 2026 sources): Vulkan LLM kernel
+  design (llama.cpp pattern: build-time GLSL→SPIR-V, per-quant kernels,
+  dequant inside the kernel; dotLLM finding: F32 widening = 8× bytes /
+  8× VRAM / ≈1/8 decode speed); NDK OpenMP (static-only, unreliable →
+  pthreads); bitnet.cpp ternary kernels (I2_S/TL1/TL2, integer-exact);
+  official SDK distribution (LunarG tarball + published SHA-256, GLIBC ≥
+  2.35, SDK ships no drivers; Vulkan headers/libs on GitHub → sandbox
+  compile check possible).
+- [x] Step 3 — baseline: `make clean && make test-run` → **exit 0**,
+  0 failures (recorded in PLANNING.md §3 with per-suite counts, parsed
+  from this run, R21). Hot path: scalar matvec, per-row Q4_0 dequant,
+  ~15 mallocs/token, no parallelism. `[derived]` ≈ 3.5 GB/token expert
+  re-reads matches the owner's 50.5 s/16 tokens → decode is I/O-bound.
+  `models/` empty → the 1.1B baseline is not locally reproducible
+  (owner machine + synthetic 3B leg).
+- [x] Step 4 — feasibility: everything requested is doable within the
+  invariants (determinism contract per PLANNING.md I7: MT bit-identical
+  by construction, TERNARY2 GPU bit-identical, Q4_0 GPU = greedy + ε);
+  hybrid offloading = net loss (PLANNING.md §5); the old "stop before
+  GPU" conclusion applies only to the v1 demo model (~18 ns/token), not
+  to the 1.1B MoE; sandbox limits listed honestly (PLANNING.md §8).
+- [x] Step 5 — questionnaire answered by the owner: **Vulkan Compute;
+  Linux x86-64 desktop (GPU opt-in, Android stays CPU); NO hybrid mode;
+  CI cache = pip + ccache**. The owner additionally asked for: clean
+  logging, documentation, intelligent planning, a planning file **named
+  in English** with individually checkable items and EXACT descriptions
+  of what must be done (style of the old README roadmap checkboxes, to
+  be continued there after each merge) + room for extra features.
+- [x] **PLANNING.md created** (repo root; English per R31): invariants
+  I1–I7, locked decisions D1–D5, measured baseline, phases P0 (CI
+  cache) → P1 (CPU MT + expert cache + bench) → P2 (converter: progress,
+  Q6_K, torch fast path, SPM verification) → P3 (U32_PAIRS format
+  change) → P4 (Vulkan GPU: build flag, loud detection, kernels,
+  `--device` + TTY prompt, setup_gpu.sh, lavapipe CI job), hybrid
+  rationale, backlog/extra features, per-phase logging protocol,
+  sandbox limits, 5 open questions.
+- [ ] **Waiting for the owner's explicit GO** (phase by phase; proposed
+  start: P0). Open questions: PLANNING.md §9 (stale remote branch
+  cleanup, Q4_0 ε, lavapipe job, expert-cache default, order).
+
+**Note (no destructive action taken):** 5 stale `arena/*` + 1 `backup/*`
++ 1 `revert-59-*` remote branch from old sessions still exist upstream
+(none merged into main). Cleanup only with explicit owner approval
+(R19); each branch will be listed with its exact status before any
+deletion.
+
+## Round 2026-12-04 (round 23: P0 — CI cache + speed-up, GO received)
+
+**Session start (R33):** 2026-12-04 (branch `arena/18c6ce18-bestai`, base
+`4b9e075`; `origin/main` = `d2b92a9`). Read before the first code edit
+this phase: `.github/workflows/ci.yml` (full, all jobs),
+`.github/workflows/lint.yml` (full), `Makefile` (full — `CC ?= gcc`,
+`.PHONY` targets, `clean`), `tools/session_start_check.sh` (the R33 gate
++ its negative control, to confirm the marker format), `src/main.c`
+lines 655–895 (the `--text-prompt` prefill + the `[Text-out]:` decode
+loop), `src/hydra_moe.c` (the vocab load `moe_load_vocab` +
+`hydra_moe_decode_token`/`hydra_moe_encode_text`), `.agents/Environment.md`
+(the yamllint/actionlint invocation + the /tmp/lintenv recipe), and the
+PyPI live versions of the three linters (fetched, not assumed).
+
+**Owner GO (2026-12-04):** explicit GO to start P0 and proceed
+P0→P1→P2→P3→P4, one PR per phase, owner merges each (R17). Answers to
+PLANNING.md §9 captured as decisions D6–D9 (stale remote branches left
+untouched; lavapipe job included; expert-cache default 256 MB; Q4_0 GPU
+logit ε = 1e-3). PLANNING.md header flipped DRAFT → P0 IN FLIGHT.
+
+**Owner-reported bug (folded into P1 as P1.9):** on the real 1.1B
+`tinyllama.hydra2`, `--text-prompt "The capital of Germany is"` produced
+32 valid token IDs but `[Text-out]:` printed only the first token
+(`Berlin`). **Read-only pre-diagnosis (no code changed yet, R32 — not
+discriminated):** the CLI decode loop (`src/main.c` ~809–831) calls
+`hydra_moe_decode_token()` per token and does a silent `continue` on any
+`tl < 0`; `hydra_moe_decode_token` returns `-1` when `token >=
+cfg.vocab_size` or when `cap < vocab_len[token]` (the CLI `tbuf` is
+1024 bytes). Two live hypotheses: (H1) the decoder genuinely rejects
+tokens 1..31 (buffer/vocab-size/len) so the text is truncated by the
+silent skip; (H2) the model emits low-content tokens after `Berlin`
+(repeated space/`▁`) so the text is present but looks truncated on a
+terminal. P1.9 will add a loud count-based diagnostic, reproduce on the
+owner model with a per-token id→string dump to pick H1 vs H2, then fix
+the root cause (H1) with a falsifiable regression test, or document the
+artefact (H2) while keeping the diagnostic. Display/robustness only —
+the ID stream must stay bit-identical (I1/I3).
+
+### P0 changes made this round (all reviewable in the PR)
+
+- [x] **P0.1 — pip cache + pinned lockfile.** New `requirements-ci.txt`
+  (root) pins bandit 1.9.4, pyflakes 4.1.0, PyYAML 6.0.4 (= the "latest"
+  versions fetched from PyPI on 2026-12-04, so today's verdicts are
+  unchanged; pins make future runs deterministic). `lint.yml >
+  python-lint` and `lint.yml > ai-threat-scan` now use
+  `setup-python` `cache: pip` + `pip install -r requirements-ci.txt`
+  (was: unpinned `pip install <names>` every run).
+- [x] **P0.2 — ccache for the C builds.** `ci.yml > build-test`
+  (ubuntu + macos legs): restore/install/save a `~/.cache/ccache` keyed
+  on `hashFiles(Makefile, src/**, include/**, tests/**)`; `cc`/`gcc`
+  routed through ccache via `$HOME/bin` symlinks on `GITHUB_PATH`; an
+  in-step probe proves the wrapper actually intercepts (R25).
+  `ci.yml > neon-test`: same for its host `make all` (the cross-compile
+  is intentionally NOT wrapped). Save steps are `success()`-gated so a
+  failed build never publishes a broken cache.
+- [ ] **P0.3 — No coverage loss:** verify the matrix runs the identical
+  gate set + counts as today (first main run after merge).
+- [x] **P0.4 — Verify the workflow YAMLs with the formatter gates.**
+  Local run 2026-12-04: `yamllint` (Environment.md inline config) —
+  initially 13 pre-existing findings (8× bracket spacing in
+  ci/lint/release, 3× line-length in vibeworks-check, 1× missing
+  trailing newline in release.yml; verified pre-existing via
+  `git show HEAD:...` + yamllint, NOT introduced by P0) → fixed
+  mechanically (bracket spacing, trailing newline, three long embedded
+  Python dict literals reformatted as multi-line continuations).
+  Re-run: **yamllint 0 findings**, `tools/workflow_yaml_check.sh` ok
+  (5 files, negative control proven), `tools/workflow_lint_check.sh`
+  (actionlint) ok (4 files, negative control proven). The reformatted
+  vibeworks heredoc Python was extracted and `py_compile`d: OK.
+- [x] **P0.5 — Speed-up audit (BEFORE numbers measured, R32).** Last
+  main push (run 47408433033 = ci.yml, 47408433030 = lint.yml, PR #94
+  merge, 2026-12-04): ci.yml — lint 0.85 min, build-test(ubuntu) 0.55,
+  build-test(macos) 0.73, neon-test 0.42, gpu-bench 0.07, android-apk
+  3.95, jni-signatures 0.25, macos-strict-scan 0.13, llama-pin 0.60;
+  lint.yml — android-lint 3.67, c-lint 1.75, codeql c-cpp 1.33,
+  codeql js 1.10, web-lint 0.63, ai-threat-scan 0.50, sanitizers 0.38,
+  semgrep 0.30, python-lint 0.17, jni-lint 0.12, docs-lint 0.10,
+  release-config 0.07. Sandbox reference (2 cores): `make clean all`
+  3.0 s, `make test` (build 5 test binaries) 12.2 s. Assessment:
+  ccache saves the compile share of build-test/neon-test on WARM runs
+  (docs-only commits, re-runs) — estimated 15–30 s per leg (the full
+  build is only ~15–30 s of a 33–44 s leg here); pip caching saves the
+  ~10–20 s wheel install in python-lint/ai-threat-scan and — the bigger
+  value — removes linter-release non-determinism. The two biggest
+  remaining sinks (android-apk 3.95 min, android-lint 3.67 min) are
+  ALREADY warm-cached (SDK/Gradle pattern); CodeQL (2.43 min combined)
+  is an external service with no caching option → deferred, documented
+  here. AFTER numbers: the second main push after the merge (first
+  post-merge push = cold cache SAVE, second = HIT).
+
+### Verification (local, this round) — all executed 2026-12-04
+
+- [x] Formatter gates (P0.4): yamllint 0 findings, workflow_yaml_check
+  ok, actionlint ok (all three logged above).
+- [x] Pinned-requirements proof (P0.1): fresh venv,
+  `pip install -r requirements-ci.txt` → bandit==1.9.4,
+  pyflakes==4.1.0, PyYAML==6.0.4 exactly; `pyflakes tools/` OK;
+  `bandit -r tools/ --severity-level medium` → 0 medium+ issues
+  (6439 LOC, 49 low = the standing triage).
+- [x] AI threat scan: `--self-test` ok (31 rules), tree scan
+  `--fail-on high` → VERDICT PASS (no new findings from the new files).
+- [x] R33 gate: `tools/session_start_check.sh` ok (this round's marker
+  passes, negative control proven). Docs claim lint: all ok.
+- [x] C suites (C code untouched this phase; build + fast suites
+  re-run for proof): hydra-test 234/0, jni-batch-test 128/0,
+  large-model-test 7/0. The full `make test-run` baseline of this
+  session (exit 0, all suites) stands — no C/Python source changed.
+- [ ] Push + PR (R17: owner merges); CI green on the PR (lint tier);
+  poll the first two main runs after merge: run 1 = cache SAVE
+  (evidence in the ccache step log), run 2 = cache HIT + pip cache hit.

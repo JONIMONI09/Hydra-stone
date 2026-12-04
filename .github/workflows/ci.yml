@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
 
 jobs:
@@ -240,6 +240,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Speed-up (2026-12-04, PLANNING.md P0.2): every CI run starts from a
+      # clean checkout, so every run recompiles every translation unit from
+      # scratch. ccache turns a full rebuild into a partial one - only the
+      # TUs that actually changed recompile. The key is built from the
+      # Makefile + all C sources/headers, so a source change is a cache miss
+      # and an unchanged file is a hit. The cross-compile below is NOT
+      # wrapped (it keeps $CC_AARCH64 as-is); only the host build benefits.
+      - name: Restore ccache (host build)
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('Makefile', 'src/**', 'include/**', 'tests/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: Install ccache (host build)
+        run: |
+          # Self-contained: this runs BEFORE the cross-compiler step that
+          # does the apt-get update, so it must update the lists itself or
+          # the install can fail on a fresh runner ("Unable to locate").
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+          ccache --version | head -1
+          # Route cc/gcc through ccache: a symlink named like the compiler
+          # makes ccache wrap the real binary (documented ccache usage).
+          # $GITHUB_PATH entries are PREPENDED to PATH, so $HOME/bin
+          # shadows /usr/bin on the runner.
+          mkdir -p "$HOME/bin"
+          ln -sf "$(command -v ccache)" "$HOME/bin/cc"
+          ln -sf "$(command -v ccache)" "$HOME/bin/gcc"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          ccache -s | head -3 || true
+
       # 2026-11-01: ubuntu-latest moved to Ubuntu 26.04 (actions/
       # runner-images#14748); the old gcc-12 pin is gone from the new
       # image's apt sources (this job failed three times in a row on
@@ -394,6 +428,16 @@ jobs:
           path: neon-report.txt
           if-no-files-found: ignore
 
+      # Persist for the next main run. Saving on success only: a failed
+      # job must not publish a ccache built from a broken build (same
+      # reasoning as the Gradle dependency cache below).
+      - name: Save ccache (host build)
+        if: success() && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('Makefile', 'src/**', 'include/**', 'tests/**') }}
+
       - name: Clean up
         if: always()
         run: rm -f hydra-run hydra-test hydra-run-arm hydra-test-arm parity.hydra
@@ -415,10 +459,55 @@ jobs:
       # unreported while the workflow still looks green on that leg.
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest ]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      # Speed-up (2026-12-04, PLANNING.md P0.2): every CI run starts from a
+      # clean checkout, so today every run recompiles every translation
+      # unit from scratch - including the five sanitizer rebuilds below,
+      # whose flags differ from the -O3 build and therefore get their own
+      # ccache entries automatically (ccache keys on the full command
+      # line). The key is built from the Makefile + all C sources/headers:
+      # a source change is a cache miss, an unchanged file is a hit.
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('Makefile', 'src/**', 'include/**', 'tests/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: Install ccache + prove the wrapper intercepts
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            brew install --quiet ccache
+          else
+            sudo apt-get install -y -qq ccache
+          fi
+          ccache --version | head -1
+          # Route cc/gcc through ccache: a symlink named like the compiler
+          # makes ccache wrap the real binary (documented ccache usage).
+          # $GITHUB_PATH entries are PREPENDED to PATH, so $HOME/bin
+          # shadows /usr/bin on both runners.
+          mkdir -p "$HOME/bin"
+          ln -sf "$(command -v ccache)" "$HOME/bin/cc"
+          ln -sf "$(command -v ccache)" "$HOME/bin/gcc"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          # Prove the interception (R25 - a mechanism that cannot be
+          # proven to work is decoration): the probe compiles must land
+          # in ccache's stats. If the wrapper is not in the compiler
+          # path, the stats stay untouched and this step fails loudly
+          # instead of silently not caching.
+          echo 'int probe(void){return 0;}' > /tmp/ccache-probe.c
+          cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
+          cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
+          ccache -s | sed -n '1,12p'
+          ccache -s | grep -Eqi 'hit rate +[1-9]' \
+            || { echo "::error::ccache intercepted no compile (no hit in stats) - the cc/gcc wrapper is not in the compiler path"; exit 1; }
+          echo "ok: cc is routed through ccache (second probe compile hit the cache)"
 
       - name: Build engine + tests
         run: |
@@ -640,6 +729,18 @@ jobs:
           name: build-errors-${{ matrix.os }}
           path: failure-report-${{ matrix.os }}.txt
           if-no-files-found: ignore
+
+      # Persist the ccache for the next main run. Saved on success only:
+      # a failed build must not publish a cache built from broken sources
+      # (same reasoning as the Gradle dependency cache in android-apk).
+      # Each matrix leg saves under its own key (runner.os differs), so the
+      # ubuntu and macos caches never collide.
+      - name: Save ccache
+        if: success() && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('Makefile', 'src/**', 'include/**', 'tests/**') }}
 
       - name: Clean up
         run: make clean

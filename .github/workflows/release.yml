@@ -32,8 +32,8 @@ name: Release
 
 on:
   push:
-    branches: [ 'main' ]
-    tags: [ 'v*.*.*' ]
+    branches: ['main']
+    tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
       tag:
@@ -493,7 +493,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [ version, build-linux, build-macos, build-android ]
+    needs: [version, build-linux, build-macos, build-android]
     # In a manual dry run nothing is published - the four build jobs still
     # run to completion.
     if: needs.version.outputs.publish == 'true'

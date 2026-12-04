@@ -119,14 +119,28 @@ jobs:
                       for vid in group.get("ids") or []:
                           severity[vid] = group.get("max_severity") or ""
                   for v in p.get("vulnerabilities") or []:
-                      out["vulnerabilities"].append({"package": pkg.get("name"), "version": pkg.get("version"), "ecosystem": pkg.get("ecosystem"), "id": v.get("id"), "summary": (v.get("summary") or "")[:200], "severity": severity.get(v.get("id"), ""), "source": source})
+                      out["vulnerabilities"].append({
+                          "package": pkg.get("name"),
+                          "version": pkg.get("version"),
+                          "ecosystem": pkg.get("ecosystem"),
+                          "id": v.get("id"),
+                          "summary": (v.get("summary") or "")[:200],
+                          "severity": severity.get(v.get("id"), ""),
+                          "source": source,
+                      })
           out["vulnerabilities"] = out["vulnerabilities"][:300]
 
           semgrep = load(".vw-semgrep.json")
           out["tools"]["semgrep"] = semgrep is not None
           for x in ((semgrep or {}).get("results") or [])[:300]:
               extra = x.get("extra") or {}
-              out["findings"].append({"file": x.get("path"), "line": (x.get("start") or {}).get("line"), "rule": x.get("check_id"), "severity": extra.get("severity"), "message": (extra.get("message") or "")[:300]})
+              out["findings"].append({
+                  "file": x.get("path"),
+                  "line": (x.get("start") or {}).get("line"),
+                  "rule": x.get("check_id"),
+                  "severity": extra.get("severity"),
+                  "message": (extra.get("message") or "")[:300],
+              })
 
           try:
               with open(".vw-todos.txt", encoding="utf-8", errors="replace") as f:
@@ -144,7 +158,13 @@ jobs:
           extra = []
           def add(tool, file, line, rule, severity, message):
               if len(extra) < 100:
-                  extra.append({"file": (file or "").removeprefix("./"), "line": line if isinstance(line, int) else None, "rule": f"{tool}:{rule}", "severity": severity, "message": (message or "")[:300]})
+                  extra.append({
+                      "file": (file or "").removeprefix("./"),
+                      "line": line if isinstance(line, int) else None,
+                      "rule": f"{tool}:{rule}",
+                      "severity": severity,
+                      "message": (message or "")[:300],
+                  })
 
           bandit = load(".vw-bandit.json")
           if bandit is not None:
