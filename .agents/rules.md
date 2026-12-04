@@ -316,3 +316,38 @@ unless they explicitly override it in the same session.
     the plan alive), or prepare the next implementation step (read
     the relevant source, design the change, write the test first).
     "Waiting" is not a work item; "preparing while waiting" is.
+41. **R41 — Volatile external facts require a live web lookup, never
+    parametric memory** (owner directive 2026-12-04: "bei besonderen
+    Dingen ... unbedingt ... websuche machen"). "Special things" =
+    facts that change over time and that my training data predates or
+    may hold stale: **CVE IDs and their affected/fixed versions,
+    security advisories, library/npm/pip package versions and their
+    patched releases, external API/SDK/tool behaviour, anything
+    date-stamped or version-pinned.** Before acting on or documenting
+    ANY such fact:
+    1. Do a **web search — at least once, and MORE when the first
+       result is ambiguous, conflicting, or does not pin the exact
+       version/fact.** Never answer from memory (e.g. "cross-spawn was
+       fixed in 7.0.5") — the answer can be a whole release stale
+       (the cross-spawn 7.0.6 pin was vulnerable to THREE freshly
+       disclosed CVEs, only fixed in 7.1.0/7.1.1/7.1.2, all released
+       after any training cutoff).
+    2. Prefer **authoritative primary sources** over secondary blogs:
+       the package registry (`registry.npmjs.org`, PyPI), the vendor
+       advisory database / release notes, the project's own
+       security-advisory page. For a security-critical fix, cross-check
+       **at least two** sources before pinning a version.
+    3. This sandbox often restricts general web to an allowlist. When
+       the general web is blocked, a targeted query to the
+       **authoritative registry/advisory API that IS reachable**
+       (npm registry, PyPI, GitHub Advisory Database via `gh api`,
+       `dist-tags`/version lists) satisfies the requirement and is
+       usually MORE authoritative than a general search. This is how
+       the cross-spawn 7.1.2 pin was verified (registry `dist-tags` +
+       the advisory CVE-to-fixed-version table).
+    4. Record in `session.md` (R2): what was searched/queried, the
+       source, and the version/fact concluded, so the decision is
+       traceable and re-verifiable.
+    Complements R26 (do not trust a *description*): R41 is the
+    proactive half — go to the web for the volatile fact in the first
+    place, instead of trusting parametric memory at all.

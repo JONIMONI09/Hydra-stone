@@ -2544,3 +2544,76 @@ crowd out per_page=8 (now per_page=30 + workflow whitelist).
   value — commands:
   `./hydra-run tinyllama.hydra2 --bench 16 --threads {1,2,4} --expert-cache {0,256}`
   (JSON carries the token stream for the hash).
+
+---
+
+## Round 26 — 2026-12-04 — Dependabot: pin transitive cross-spawn to 7.1.2 (3 alerts, 1 Critical) + new rule R41 (web-search volatile facts)
+
+**Session start (R33):** 2026-12-04 (branch arena/18c6ce18-bestai). Read: AGENTS.md, session.md (round 25), errors.md (top), rules.md (R1-R41), user.md, Environment.md, skills/ci-triage.
+
+### Owner directive (2026-12-04)
+
+Screenshot of `github.com/.../security/dependabot`: 3 open + 1 closed
+alerts, all `cross-spawn` (npm, transitive, `package-lock.json`). Fix
+them. ALSO record in the rules + skills that I must web-search (>= once,
+more if needed) for "special things".
+
+### Facts checked (R41 — web-searched, not from memory)
+
+- **web_search** for the cross-spawn CVEs returned the full advisory
+  chain (disclosed 2026-11-28 -> 12-01, all AFTER the 7.0.6 pin):
+  * CVE-2026-137199 (Critical, CVSS 9.2) — batch-file command
+    injection — fixed 7.1.0
+  * CVE-2026-137197 (High) — non-plain-command injection; the 7.1.0
+    fix was bypassable — fixed 7.1.1
+  * CVE-2026-137198 (High) — backslash-before-quote arg injection —
+    fixed 7.0.x->7.1.0
+- **registry.npmjs.org** `dist-tags`: `latest=8.0.0`, `7x=7.1.2`,
+  `6x=6.0.10`; 7.1.2 published 2026-11-29 (the 7.x release that also
+  fixes a batch-file regression 7.1.0 introduced). Target = **7.1.2**.
+- The Dependabot-alerts REST endpoint (`gh api .../dependabot/alerts`)
+  returns 403 for the `gh` integration token — the registry `dist-tags`
+  + the advisory CVE->fixed-version table are the authoritative
+  fallback (both reachable in this sandbox). Recorded as R41 guidance.
+
+### Implementation
+
+- `package.json`: added `"overrides": { "cross-spawn": "7.1.2" }`
+  (cross-spawn is TRANSITIVE — via `eslint ^7.0.6` — so it is pinned
+  with an override, the advisory-recommended approach for transitive
+  deps; eslint's `^7.0.6` range still accepts 7.1.2).
+- `npm install` regenerated `package-lock.json`: minimal 3-line diff
+  (version/resolved/integrity), 7.0.6 -> 7.1.2. Nothing else changed.
+
+### Verification (R7/R32, measured)
+
+- `npm audit` -> **0 vulnerabilities**.
+- `node -e "require('cross-spawn/package.json').version"` -> **7.1.2**
+  (the actually-loaded copy).
+- `npm run lint` (the exact CI command; eslint is the cross-spawn
+  consumer) -> exit 0.
+- `git diff` = package.json (+3) + package-lock.json (3 lines);
+  `node_modules` is gitignored (not committed).
+
+### New rule R41 (owner directive)
+
+`.agents/rules.md` R41 — volatile external facts (CVE IDs + affected/
+fixed versions, advisories, package/library versions + patched
+releases, external API behaviour) require a LIVE web lookup, never
+parametric memory: search >= once (more if not pinned), prefer the
+authoritative registry/advisory source, and in an allowlisted sandbox a
+targeted query to the reachable registry/advisory API satisfies it;
+record the search + source + conclusion in session.md (R2).
+Cross-referenced in the `session-workflow` skill (During-work bullet +
+the session-start rule range R1-R35 -> R1-R41) and the `ci-triage`
+skill (security-scan/Dependabot triage note).
+
+### State at this round's commit
+
+- [x] Dependabot cross-spawn alerts fixed (7.0.6 -> 7.1.2), npm audit 0.
+- [x] R41 added to rules.md + session-workflow + ci-triage skills.
+- [x] CHANGELOG + session.md updated (R2).
+- [ ] Push is still BLOCKED by the open PR #96 (round 25): this round's
+  change (package.json + package-lock.json + the .agents docs) sits on
+  the same branch; it is committed locally and will go out with the P1
+  PR (or its own, once #96 merges and main syncs per R39).

@@ -2,6 +2,38 @@
 All notable changes to this project, per change, are recorded here and in
 `.agents/session.md` (.agents/rules.md R2). Newest entries first.
 
+## 2026-12-04 (round 26) — Dependabot: pin transitive `cross-spawn` to 7.1.2 (fixes 3 open alerts, 1 Critical); new rule R41 (web-search volatile facts)
+
+Three Dependabot alerts opened on `cross-spawn` (npm, **transitive**,
+via `eslint ^7.0.6`, pinned in `package-lock.json` at **7.0.6**) — the
+advisories were disclosed 2026-11-28→12-01, after 7.0.6 shipped:
+
+- **CVE-2026-137199** (Critical, CVSS 9.2) — command injection on
+  Windows when spawning batch files → fixed in **7.1.0**
+- **CVE-2026-137197** (High) — command injection when the command is
+  not a plain program name/path (the 7.1.0 fix was bypassable) →
+  fixed in **7.1.1**
+- **CVE-2026-137198** (High) — argument injection via a backslash
+  before a double quote → fixed in **7.1.0**
+
+**Fix:** `cross-spawn` is a transitive dependency, so it is pinned with
+an npm `overrides` entry in `package.json` → `7.1.2` (the 7.x release
+that also repairs a batch-file regression 7.1.0 introduced, per the
+advisory + registry `dist-tags`; verified against the npm registry and
+the GitHub Advisory Database — R41). `npm install` regenerated
+`package-lock.json` with a minimal 3-line diff (7.0.6 → 7.1.2).
+**Verified:** `npm audit` → 0 vulnerabilities; the loaded version is
+7.1.2; `npm run lint` green (the eslint path that consumes
+cross-spawn).
+
+**New working rule R41** (owner directive: web-search volatile
+external facts): CVE IDs, advisories, and package/library versions +
+their patched releases are never answered from memory — web-search at
+least once (more if not pinned), prefer the authoritative
+registry/advisory source, record it in `session.md`. Recorded in
+`.agents/rules.md` (R41), cross-referenced in the `session-workflow`
+and `ci-triage` skills.
+
 ## 2026-12-04 (round 25) — Phase 1: multithreaded MoE decode + expert payload cache + MoE `--bench` (+ the P1.9 text-out fix)
 
 Phase 1 of the [PLANNING.md](PLANNING.md) sequence (owner GO 2026-12-04):

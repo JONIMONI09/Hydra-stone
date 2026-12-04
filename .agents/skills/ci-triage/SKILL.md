@@ -17,6 +17,17 @@ guessing. All techniques below were verified on live runs
   blocked (this sandbox cannot fetch them: `gh api .../logs` and
   artifact zip downloads die with a token/EOF error).
 
+**Security-scan / Dependabot findings (red "Lint & Security", a
+Dependabot alert, a CodeQL alert): research the exact version before
+fixing (R41).** A "bump the dep" is a volatile external fact — web-search
+the CVE/advisory (at least once, more if unambiguous) and the package
+registry to pin the *exact* fixed version, then verify locally
+(`npm audit` / `pip audit` → 0, the lock diff is minimal, the consumer
+still runs). The Dependabot-alerts REST endpoint may 403 for the `gh`
+integration token — the registry `dist-tags`/version list + the vendor
+advisory page are the authoritative fallback. (→ cross-spawn 7.0.6 →
+7.1.2, three CVEs, 2026-12-04, `session.md` round 26.)
+
 ## Step 0 — A RUNNING run: monitor in the background, collect at the end (R36/R38)
 
 Never block the turn on a live run. The repo's CI "cron job" (the
