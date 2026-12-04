@@ -3336,3 +3336,39 @@
   there is exactly one place to edit (the script), and both the Makefile
   and every CI leg pick it up automatically; a count mismatch still
   fails loudly in the test binary itself.
+
+## 2026-12-04 (ccache fix-now) — first ccache fix regressed the proof step on ALL platforms; the runner log blob is unreadable from the sandbox, so the cause was unrecoverable without self-diagnosis (R42)
+
+- **Symptom:** PR #97 (merge 570c9ae) landed the ccache "launcher method"
+  fix (replace the `$HOME/bin/{cc,gcc}` symlink masquerade with `ccache
+  cc`, plus two `ccache --set-config` calls). The push-to-main run
+  47433569763 then failed the ccache proof step on neon-test (ubuntu) AND
+  build-test (ubuntu + macos). macOS had PASSED before (run 47427780050)
+  and regressed. The only annotations were the generic "Process completed
+  with exit code 1" + a Node-20 deprecation warning — none of the
+  `::error::[ccache-diag]` lines (which live inside the trailing
+  intercept-check block) appeared.
+- **Root cause:** the step failed at a `set -e` line BEFORE the
+  intercept-check diagnostic block. The new/changed lines were the two
+  `ccache --set-config` calls and `ccache cc -c`. R41 web-check confirmed
+  `compiler_check content` and `base_dir` are VALID ccache 4.x keys/values
+  (ccache manual), so it was a runtime failure of one of those lines — but
+  the exact line was unrecoverable from this sandbox: `gh run view --log`
+  (and `--log --job`) redirect to `blob.core.windows.net`, off the network
+  allowlist → EOF, and the job-log blob API GET also EOFs.
+- **Fix (PR #98, commit 06a3c86, merged ed4abea):** rewrote BOTH the
+  neon-test and build-test ccache steps to be self-diagnosing (every
+  command emits a named `::error::[cc-diag]` annotation + ccache version +
+  resolved `cc` + active config on failure); made the launcher bulletproof
+  (resolve the compiler to an ABSOLUTE path, `cc` → `gcc` → `clang`, call
+  `ccache "$CC_BIN" -c …`); made the two `--set-config` NON-FATAL warnings
+  (they tune cross-run hit rate, are not required to intercept, and must
+  not mask the real failure). Result: run 47435045287 — neon-test (ubuntu)
+  and build-test (macos) ccache proof = SUCCESS (macOS no longer regressed).
+- **Prevention:** R42 (new) — a CI step wrapping an external tool must
+  self-diagnose at EVERY command, not just the final check; the signature
+  "the only annotation is 'Process completed with exit code N'" means the
+  failure is before the step's diagnostic block. `tools.md` corrected
+  (ccache is NOT in the sandbox); the `ci-triage` skill gained that
+  signature + the `commits/{sha}/check-runs` → `check-runs/{id}/annotations`
+  path (NOT `actions/runs/{id}/check-runs`, which 404s).

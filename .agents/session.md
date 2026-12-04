@@ -2731,3 +2731,40 @@ readable channel). Also:
   exact uncacheable reason via CCACHE_DEBUG.
 - Validated locally: both run bodies pass `bash -n`; no masquerade
   symlink leftovers; step boundaries clean.
+
+### RESOLVED: ccache regression fixed - PR #98 merged, proof steps GREEN (22:10Z)
+
+- Owner direction (custom, 22:06Z): "Versuche alles möglich, nichts
+  beschädigen/löschen/weglassen, bitte schauen" -> merged #98 (ed4abea,
+  22:06:39Z, mergedBy JONIMONI09) - the only path, since the ccache legs
+  are main-only and the fix is purely additive (nothing deleted/omitted).
+- main run 47435045287: neon-test (ubuntu) "Install ccache (host build)"
+  = SUCCESS; build-test (macos) "Install ccache + prove the wrapper
+  intercepts" = SUCCESS (macOS had regressed on 570c9ae - now green);
+  build-test (ubuntu) ccache proof in progress (same code as neon-test).
+  So the absolute-path launcher (CC_BIN, cc->gcc->clang) + non-fatal
+  --set-config RESOLVED the regression.
+- The 570c9ae root cause is un-pinned to a single line (the runner log
+  blob is unreadable from this sandbox), but it is now moot: the rewritten
+  step is self-diagnosing (any future failure is named in the annotations)
+  and the launcher is bulletproof, so it is robust. Full run (cross-compile
+  + ASan/UBSan builds, unchanged code) completing; watcher
+  main-run-green-watcher-60309c4b confirms the terminal green.
+
+### Rulebook improved from the ccache lesson (2026-12-04)
+
+Owner: "weiter, schaue Regelwerk, verbessern ggf, mache alles intelligent".
+- **R42 (new, rules.md):** a CI step wrapping an external tool must be
+  self-diagnosing at EVERY command (named `::error::` annotation + tool
+  state), because the sandbox can't read the runner log blob; the "only
+  annotation is 'exit code N'" signature = failure BEFORE the diagnostic
+  block; best-effort tuning must be non-fatal (`|| warn`).
+- **tools.md (R37 fix):** ccache is NOT in the sandbox (was wrongly listed
+  as "host image"); added the CI log-blob/annotations channel + the
+  `commits/{sha}/check-runs` -> `check-runs/{id}/annotations` path (NOT
+  `actions/runs/{id}/check-runs`, which 404s).
+- **errors.md (R3):** logged the 570c9ae ccache regression (symptom /
+  cause / fix / prevention).
+- **ci-triage skill:** the new exit-code-only signature + the check-runs
+  id-lookup + slug fixed to the current `Hydra-stone` (BestAI redirects).
+- Validator: `check_subagents.py` 25 checks / 0 failures.

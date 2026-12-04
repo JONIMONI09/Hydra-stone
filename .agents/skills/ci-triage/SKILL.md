@@ -53,9 +53,11 @@ ephemeral (`/tmp`).
 ## Step 1 — Map the run before reading anything
 
 ```bash
-gh api "repos/JONIMONI09/BestAI/actions/runs?branch=<branch>&per_page=5" \
+# repo renamed BestAI -> Hydra-stone; the old name still redirects, but
+# use the current slug (it matches `git remote get-url origin`):
+gh api "repos/JONIMONI09/Hydra-stone/actions/runs?branch=<branch>&per_page=5" \
   --jq '.workflow_runs[] | {id, name, event, status, conclusion, created_at}'
-gh api repos/JONIMONI09/BestAI/actions/runs/<run_id>/jobs --jq \
+gh api repos/JONIMONI09/Hydra-stone/actions/runs/<run_id>/jobs --jq \
   '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | {name, conclusion}'
 ```
 
@@ -69,7 +71,13 @@ Job logs and artifact downloads are blob-blocked from this sandbox,
 but annotations are readable:
 
 ```bash
-gh api repos/JONIMONI09/BestAI/check-runs/<job_id>/annotations --jq \
+# 1) find the job's check-run <id> from the COMMIT (NOT
+#    `actions/runs/<run_id>/check-runs` — that endpoint 404s; check-runs
+#    hang off the commit, not the run):
+gh api repos/JONIMONI09/Hydra-stone/commits/<sha>/check-runs --jq \
+  '.check_runs[] | select(.name == "<job>") | {name, id, conclusion}'
+# 2) read that check-run's annotations:
+gh api repos/JONIMONI09/Hydra-stone/check-runs/<id>/annotations --jq \
   '.[] | .annotation_level + " | " + (.path // "n/a") + ":" + (.start_line|tostring) + " | " + (.message[:300])'
 ```
 
@@ -78,6 +86,16 @@ Compiler diagnostics (kotlinc "Unresolved reference …", clang
 also publish `::error::`/`::warning::` annotations deliberately for
 this reason (the Android lint gate prints the gradle tail into an
 annotation). Read the annotations FIRST, always.
+
+**A red step whose ONLY annotation is "Process completed with exit code N"**
+(no custom message) is a distinct signature from the plain-output-gate case
+below: it means the failure is at a `set -e` line BEFORE the step's own
+diagnostic block, i.e. the step is not self-diagnosing (R42) — the 570c9ae
+ccache-regression signature. Do NOT guess which line: rewrite the step so
+every command that can fail emits a named `::error::` annotation (the
+command + the tool's state: version, resolved binary, active config), keep
+best-effort tuning non-fatal (`|| warn`), re-run, and read the new
+annotations.
 
 If a gate only prints PLAIN output + an exit code (e.g. cppcheck with
 `--error-exitcode=2` shows nothing but "Process completed with exit
