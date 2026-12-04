@@ -2004,3 +2004,13 @@ migration (U32_PAIRS + 32-bit engine signatures end to end) is a
 FORMAT change — NOT this round. The issue's scoped fix (probe and
 conversion agree; big-vocab refused loudly) is implemented and
 tested; FORMAT-V2.md §3.2.3 now states the 16-bit domain explicitly.
+
+**Round 21 status: PR #93 OPEN, CI 100% (2026-12-04).**
+Commit `6bedbbc` pushed. CI: 17 pass / 4 skipping (GPU bench,
+build-test, neon-test, Android APK = the standing ARM-matrix skips) /
+0 fail; MERGEABLE/CLEAN. The web-lint job ran the full server suite
+("Server endpoints (node:test)" success = 63 tests incl. the two new
+issue-#92 checks). Linear: PRO-68 created (In Review, PR #93
+attached); PRO-66 description date corrected (2026-10-25 →
+2026-11-25) — the third of the three documented date fixes. Waiting
+on the owner's merge (owner merges, per protocol).
