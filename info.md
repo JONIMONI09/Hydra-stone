@@ -46,7 +46,7 @@ python3 tools/make_model.py model.hydra      # build a starter model
   across all three surfaces so one request cannot behave differently
   depending on where it was typed.
 
-## What it does today (verified 2026-10-25)
+## What it does today (verified 2026-11-25)
 
 - Loads **v1 `.hydra`** (ternary-aggregate models) and **v2
   `.hydra2`** (sparse MoE: F32 / ternary / Q4_0 experts, optional

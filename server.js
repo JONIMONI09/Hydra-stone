@@ -805,7 +805,13 @@ function probeV2(ggufPath) {
         return;
       }
       if (!report || report.ok !== true) {
-        resolve({ ok: false, reason: 'probe refused the file' });
+        /* The probe carries the concrete refusal reason since issue
+         * #92 (e.g. 'vocab N tokens exceeds the 16-bit token format')
+         * - surface it instead of a generic message. */
+        resolve({
+          ok: false,
+          reason: (report && report.reason) || 'probe refused the file',
+        });
         return;
       }
       resolve({ ok: true, report });

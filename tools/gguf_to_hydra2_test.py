@@ -691,6 +691,129 @@ def main():
                               t3a is not None and len(t3a) == 6,
                               repr(t3a)[:100])
 
+        # ==================== 10. issue #92 ============================
+        # (a) vocab > 65535 and (b) normalisation-collision duplicates
+        # must be seen by the PROBE exactly as by the conversion: the
+        # probe used to return ok:true for both file classes and only
+        # the conversion died afterwards (Llama-3.2-3B class: 128256
+        # tokens exceed the 16-bit token domain; TinyLlama: '▁' 29871
+        # + ' ' 31937 collided after glyph normalisation).
+        import json as _json92
+
+        def probe_report(path):
+            rc = subprocess.run([sys.executable,
+                                 os.path.join(HERE, 'gguf_to_hydra2.py'),
+                                 '--probe', path],
+                                capture_output=True, text=True)
+            try:
+                rep = _json92.loads(rc.stdout)
+            except ValueError:
+                rep = None
+            return rc, rep
+
+        def probe_ok_true(path, name):
+            rc, rep = probe_report(path)
+            check('issue#92 probe(%s): ok:true' % name,
+                  rc.returncode == 0 and rep is not None
+                  and rep.get('ok') is True,
+                  'rc=%d rep=%r err=%r'
+                  % (rc.returncode, rep, rc.stderr[:200]))
+
+        def probe_ok_false(path, name, substr):
+            rc, rep = probe_report(path)
+            check('issue#92 probe(%s): ok:false, %r in reason'
+                  % (name, substr),
+                  rc.returncode == 0 and rep is not None
+                  and rep.get('ok') is False
+                  and substr in rep.get('reason', '')
+                  and len(rep.get('issues', [])) > 0,
+                  'rc=%d rep=%r err=%r'
+                  % (rc.returncode, rep, rc.stderr[:200]))
+
+        # 10a. bug 1: the 70001-token file from the refusals section
+        # (merge operands above 65535) must be refused BY THE PROBE
+        # with the same 16-bit verdict the conversion gives - probe
+        # and conversion agree.
+        probe_ok_false(bigtok, 'big-vocab', '16-bit')
+        rcbig = subprocess.run([sys.executable,
+                                os.path.join(HERE, 'gguf_to_hydra2.py'),
+                                bigtok, os.path.join(tmp, 'big92.hydra2')],
+                               capture_output=True, text=True)
+        check('issue#92 conversion refuses big-vocab (16-bit)',
+              rcbig.returncode == 2 and '16-bit' in rcbig.stderr,
+              'rc=%d err=%r' % (rcbig.returncode, rcbig.stderr[:200]))
+        # 10b. the true duplicate from the refusals section (['a','b',
+        # 'a']) must be seen by the probe too.
+        probe_ok_false(dtok, 'true-duplicate', 'duplicates')
+        # 10c. the good fixture still probes ok (no over-refusal).
+        probe_ok_true(gguf, 'good-fixture')
+
+        # 10d. bug 2: the SPM glyph/space collision converts with one
+        # of the two tokens kept in its ORIGINAL bytes, in BOTH token
+        # orders (TinyLlama stores the glyph before the space).
+        def stored_vocab(path):
+            _, tt, _, tr, _, _ = parse_v2(path)
+            tv = tt['vocab']
+            return tr[tv[4]:tv[4] + tv[5]].split(b'\x00')[:-1]
+
+        for order, name in ((['a', '\u2581', ' '], 'glyph-first'),
+                            (['a', ' ', '\u2581'], 'space-first')):
+            src = os.path.join(tmp, 'coll-%s.gguf' % name)
+            build_tiny_with_tokens(src, order)
+            dst = os.path.join(tmp, 'coll-%s.hydra2' % name)
+            rc = subprocess.run([sys.executable,
+                                 os.path.join(HERE, 'gguf_to_hydra2.py'),
+                                 src, dst], capture_output=True, text=True)
+            check('issue#92 collision (%s) converts' % name,
+                  rc.returncode == 0, rc.stderr[:300])
+            if rc.returncode == 0:
+                sv = stored_vocab(dst)
+                check('issue#92 collision (%s) keeps original bytes '
+                      '(one glyph token, one space token)' % name,
+                      sorted(sv) == sorted(
+                          [b'a', b' ', '\u2581'.encode('utf-8')]),
+                      repr(sv))
+                probe_ok_true(src, 'collision-%s' % name)
+                rcE, tE = run_engine(binary, dst, 11, 8)
+                check('issue#92 collision (%s) model runs' % name,
+                      rcE == 0 and tE)
+
+        # 10e. a glyph token stored TWICE is a true duplicate (the
+        # source strings are identical): still refused by the
+        # conversion AND by the probe - the collision policy must not
+        # hide genuine duplicates.
+        dgl = os.path.join(tmp, 'dupglyph.gguf')
+        build_tiny_with_tokens(dgl, ['a', '\u2581', '\u2581'])
+        must_fail('duplicate-glyph-token', dgl, 'duplicates')
+        probe_ok_false(dgl, 'duplicate-glyph', 'duplicates')
+
+        # 10f. merge operands resolve RAW-first: the SPM merge text
+        # 'a  ' (a + the space token - the merge line is
+        # "left<space>right", so the space operand needs the second
+        # space) must land on the LITERAL-space id even when the
+        # glyph token took the normalised ' ' slot.
+        mrw = os.path.join(tmp, 'rawmerge.gguf')
+        build_tiny_with_tokens(mrw, ['a', '\u2581', ' ', 'a '],
+                               merges=['a  '])
+        mdst = os.path.join(tmp, 'rawmerge.hydra2')
+        rc = subprocess.run([sys.executable,
+                             os.path.join(HERE, 'gguf_to_hydra2.py'),
+                             mrw, mdst], capture_output=True, text=True)
+        check('issue#92 raw-first merge model converts',
+              rc.returncode == 0, rc.stderr[:300])
+        if rc.returncode == 0:
+            _, mt, _, mtr, _, _ = parse_v2(mdst)
+            mm = mt.get('merges')
+            mrules = (list(struct.unpack('<%dH' % (
+                len(mtr[mm[4]:mm[4] + mm[5]]) // 2),
+                mtr[mm[4]:mm[4] + mm[5]])) if mm else None)
+            check('issue#92 raw-first merge rule == [0, 2] (space id, '
+                  'not the glyph id)', mrules == [0, 2], repr(mrules))
+            check('issue#92 raw-first stored vocab',
+                  stored_vocab(mdst)
+                  == [b'a', '\u2581'.encode('utf-8'), b' ', b'a '],
+                  repr(stored_vocab(mdst)))
+
         print('\nAll gguf_to_hydra2 checks passed.')
         return 0
     finally:

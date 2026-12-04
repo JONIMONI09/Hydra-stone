@@ -1690,12 +1690,13 @@ test('an invalid HYDRA_IMPORT_MODE refuses to start and names the variable', asy
 });
 
 /** Builds a complete minimal-llama GGUF with the in-repo builder. */
-function writeFullLlamaGguf(name, dtype) {
+function writeFullLlamaGguf(name, dtype, extra = []) {
   const dir = path.join(ROOT, 'models', 'converted');
   const src = path.join(dir, name);
   execFileSync('python3', [
     path.join(ROOT, 'tools', 'gguf_minimal_llama.py'),
     '--out', src, '--dtype', dtype,
+    ...extra,
   ], { cwd: ROOT });
   createdFiles.push(src);
   return src;
@@ -1729,6 +1730,71 @@ test('import mode=v2 of an F32 llama GGUF: .hydra2, t4 auto, engine runs it', as
   const run = await postJSON('/api/infer', { path: j.model.path, token: 0, steps: 4 });
   assert.strictEqual(run.status, 200, JSON.stringify(run.body));
   assert.strictEqual(run.body.tokens.length, 4);
+});
+
+/* issue #92: a probe refusal must reach the client with its CONCRETE
+ * reason (the probe used to say ok:true and the conversion died
+ * later; the v2 import now refuses at the probe with the same verdict
+ * the conversion would give). Both fixtures are refused by the probe
+ * before a single payload byte is written.
+ *
+ * These two tests POST on a FRESH socket (http.request, agent:false)
+ * instead of the shared fetch pool: an earlier test in this suite
+ * (the 413-drain / 429 family) legitimately leaves a closed
+ * connection in undici's global pool, and a request that the pool
+ * hands that dead socket to fails with EPIPE before it ever reaches
+ * the server route - a client-side pool race, not a server bug (a
+ * fresh connection to the same server answers correctly every time,
+ * verified in isolation). The import CONTRACT is what is under test
+ * here, so the transport must not add a second variable. */
+function postImportFresh(name, body) {
+  const http = require('node:http');
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: PORT,
+        path: `/api/models/import?name=${encodeURIComponent(name)}&mode=v2`,
+        method: 'POST',
+        agent: false,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': body.length,
+        },
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+test('import mode=v2 refuses a >65535-token GGUF with the 16-bit reason (issue #92)', async () => {
+  const name = `r21-v2-big-${process.pid}.gguf`;
+  const src = writeFullLlamaGguf(name, 'f32', ['--vocab', '66000']);
+  const { status, body } = await postImportFresh(name, fs.readFileSync(src));
+  const j = JSON.parse(body);
+  assert.strictEqual(status, 400, JSON.stringify(j));
+  assert.strictEqual(j.rejected, true);
+  assert.ok(/16-bit/.test(j.error),
+    `the concrete 16-bit reason must reach the client: ${j.error}`);
+  const list = await json('/api/models');
+  assert.ok(!list.body.models.some((m) => m.path.includes(name.slice(0, -5))),
+    'a refused import must not leave a model behind');
+});
+
+test('import mode=v2 refuses a true-duplicate-token GGUF with the duplicate reason (issue #92)', async () => {
+  const name = `r21-v2-dup-${process.pid}.gguf`;
+  const src = writeFullLlamaGguf(name, 'f32', ['--dup-token']);
+  const { status, body } = await postImportFresh(name, fs.readFileSync(src));
+  const j = JSON.parse(body);
+  assert.strictEqual(status, 400, JSON.stringify(j));
+  assert.strictEqual(j.rejected, true);
+  assert.ok(/duplicates token/.test(j.error),
+    `the concrete duplicate reason must reach the client: ${j.error}`);
 });
 
 test('import mode=v2 of a Q4_0 llama GGUF: bit-exact raw copy (t4.all_q4_0)', async () => {

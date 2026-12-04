@@ -88,7 +88,25 @@ DOCUMENTED APPROXIMATIONS (stated, not hidden)
   (id(left), id(right)) with the target id resolved from the
   concatenation.
 
-LOUD REJECTIONS (exit 2, message names the problem)
+VOCAB ACCEPTANCE (round 13 Qodo #2/#9/#15, round 21 issue #92)
+--------------------------------------------------------------
+  The engine's vocab loader requires: no empty token, no embedded NUL,
+  no duplicate strings, and a vocabulary within the 16-bit token id
+  domain (the engine and the U16_PAIRS merge format are 16-bit;
+  FORMAT-V2.md 3.2.3). Token normalisation (glyph '\u2581'/'\u0120' and
+  '<0xNN>' -> the byte they name) may never INTRODUCE a duplicate:
+  when two distinct source tokens map to the same byte string, one of
+  them keeps its ORIGINAL (unnormalised) bytes - in the SPM
+  glyph-vs-literal-space pair the single-byte 0x20 token keeps ' '.
+  Merge operands are resolved RAW first, then by their normalised
+  form. Every check runs ONCE in accept_vocab(); the conversion dies
+  on the first issue and --probe reports ok:false with the SAME
+  reason (issue #92: the probe used to return ok:true before any of
+  these ran, so a 128k-vocab file probed ok:true and the conversion
+  died afterwards).
+
+LOUD REJECTIONS (exit 2, message names the problem; --probe reports
+the same verdict as ok:false + reason instead)
 ---------------------------------------------------
   - not a GGUF / bad version / empty file
   - general.architecture is not 'llama'
@@ -97,6 +115,10 @@ LOUD REJECTIONS (exit 2, message names the problem)
     (Q4_K, Q5_0, MXFP4, ...)
   - a required llama tensor is missing
   - head_count does not divide embedding_length
+  - an empty token / an embedded NUL / a true duplicate token
+    (source stores the same string twice)
+  - a normalisation collision with no free original form
+  - a vocabulary above 65535 (the 16-bit token id domain)
 """
 
 import argparse
@@ -690,59 +712,38 @@ def main(argv=None):
             die('output norm %s is %s, expected 1-D [dim=%d]'
                 % (norm_t.name, list(norm_t.dims), dim))
 
-        if args.probe:
-            # header-only verdict: everything above was checked without
-            # touching a payload byte; the server uses this to offer the
-            # right import mode before spending a conversion.
-            import json as _json
-            all_q4_0 = all(gguf.find(n).ggml_type == gguf_reader.T_Q4_0
-                           for n in weight_names)
-            report = {
-                'ok': True,
-                'architecture': arch,
-                'dim': dim,
-                'n_heads': n_heads,
-                'n_kv_heads': n_kv,
-                'layers': layers,
-                'inter': inter,
-                'vocab': vocab,
-                'experts': E,
-                'has_output_tensor': output is not None,
-                't4': {
-                    # dim % 32 == 0 is the loud-refusal condition; t4 is
-                    # the size-correct mode, all_q4_0 is the bit-exact one
-                    'ok': dim % 32 == 0,
-                    'all_q4_0': all_q4_0,
-                },
-                'source_bytes': os.path.getsize(args.in_gguf),
-            }
-            print(_json.dumps(report))
-            return 0
-
-        trunk.add('final_norm', 3, 0x0012, 1, dim, dim * 4,
-                  prod_bytes(flat_f32(gguf, norm_t)))
-        if output is not None:
-            if args.t4:
-                trunk.add('lm_head', 9, 0x0030, 2, vocab * dim,
-                          vocab * dim * 18 // 32,
-                          prod_t4(gguf, output))
-            else:
-                trunk.add('lm_head', 9, 0x0012, 2, vocab * dim,
-                          vocab * dim * 4,
-                          prod_flat_f32(gguf, output))
-
-        # ---- vocabulary + merges (role 8, FORMAT-V2.md 3.2.3) ----------
+        # ---- vocabulary + merges acceptance (role 8, issue #92) ------
         # Token normalisation (round-13, Qodo #15): tokenizer models
         # write the leading space as a GLYPH (llama/SPM: '\u2581...',
-        # T5: '\u0120...') or as an escaped byte (GPT-2: '<0xNN>'). The
-        # engine's byte->token map is BYTE-OPTIMAL single-char tokens,
-        # so a glyph-stored space has no token at all and --text-prompt
-        # refuses on every such model. Store the byte-equivalent string
-        # instead (each glyph/escape names exactly one byte, at any
-        # position in the token), which makes decoded output and text
-        # prompts work for both families. Normalisation happens before
-        # every id lookup, so merges (raw "left right" strings) are
-        # normalised the same way.
+        # T5: '\u0120...') or as an escaped byte (GPT-2: '<0xNN>').
+        # The engine's byte->token map is BYTE-OPTIMAL single-char
+        # tokens, so a glyph-stored space has no token at all and
+        # --text-prompt refuses on every such model. Store the
+        # byte-equivalent string instead (each glyph/escape names
+        # exactly one byte, at any position in the token), which makes
+        # decoded output and text prompts work for both families.
+        # Normalisation happens before every id lookup, so merges (raw
+        # "left right" strings) are normalised the same way.
+        #
+        # This section is the SINGLE SOURCE OF TRUTH for every
+        # vocab/merge acceptance check (issue #92): the probe and the
+        # conversion run the SAME function and can no longer disagree
+        # (the probe used to return ok:true BEFORE any of these checks
+        # ran - a 128k-vocab model probed ok:true, then the conversion
+        # died; a SentencePiece model probed ok:true, then the
+        # normalisation invented a duplicate). The engine's vocab
+        # loader (moe_load_vocab) REQUIRES: no empty token, no embedded
+        # NUL, no duplicates - a GGUF that violates any of these is
+        # refused with a loud message instead of producing a .hydra2
+        # the engine refuses to open (round-13, Qodo #2). In addition:
+        # (a) the engine's token ids are 16-bit (every hydra_engine_*
+        # signature and the U16_PAIRS merge format, FORMAT-V2.md
+        # 3.2.3), so a vocabulary above 65535 cannot be expressed at
+        # all - refuse it loudly in BOTH the probe and the conversion;
+        # (b) the normalisation must never INTRODUCE a duplicate: when
+        # two distinct source tokens map to the same byte string, one
+        # of them keeps its original (unnormalised) bytes (issue #92,
+        # bug 2 - the TinyLlama '▁' (29871) / ' ' (31937) collision).
         def normalize_token(t):
             # The space GLYPH (SPM/llama '\u2581', T5 '\u0120') and the
             # escaped byte '<0xNN>' (GPT-2) each stand for exactly one
@@ -768,30 +769,183 @@ def main(argv=None):
                 return ''.join(out)
             return t
 
-        tokens = [normalize_token(t) for t in tokens]
-        # The engine's vocab loader (moe_load_vocab) REQUIRES: no empty
-        # token, no embedded NUL, no duplicates. A GGUF that violates
-        # any of these is rejected here at conversion time with a loud
-        # message instead of producing a .hydra2 the engine refuses to
-        # open (round-13, Qodo #2).
-        seen = {}
-        for i, t in enumerate(tokens):
-            b = t.encode('utf-8')
-            if b == b'':
-                die('token %d is empty - the engine vocab loader cannot '
-                    'store it' % i)
-            if b'\x00' in b:
-                die('token %d contains an embedded NUL byte - the '
-                    'NUL-terminated vocab format cannot store it' % i)
-            if t in seen:
-                die('token %d (%r) duplicates token %d'
-                    % (i, t, seen[t]))
-            seen[t] = i
+        def accept_vocab(raw_tokens, merge_lines):
+            """Every vocab/merge acceptance check, run once.
+
+            Returns (stored, rules, issues, skipped): the token strings
+            actually stored in the vocab tensor, the resolved merge
+            (left, right) id pairs, the user-facing refusal messages
+            (empty = accepted), and the number of merge lines skipped
+            as not expressible as a token triple. The conversion dies
+            on issues[0] (round-13 message wordings preserved); the
+            probe reports ok:false with reason = issues[0]."""
+            raw = list(raw_tokens)
+            stored = []            # stored string per token id (order)
+            idx_of_raw = {}        # source string -> token id
+            idx_of_stored = {}     # stored string -> token id
+            issues = []
+            for i, r in enumerate(raw):
+                nr = normalize_token(r)
+                b = nr.encode('utf-8')
+                if b == b'':
+                    issues.append('token %d is empty - the engine vocab '
+                                  'loader cannot store it' % i)
+                    continue
+                if b'\x00' in b:
+                    issues.append('token %d contains an embedded NUL byte '
+                                  '- the NUL-terminated vocab format '
+                                  'cannot store it' % i)
+                    continue
+                if r in idx_of_raw:
+                    # A TRUE duplicate: the source itself stores the
+                    # same string twice - still refused (round-13,
+                    # Qodo #2); message wording unchanged.
+                    issues.append('token %d (%r) duplicates token %d'
+                                  % (i, nr, idx_of_raw[r]))
+                    continue
+                j = idx_of_stored.get(nr)
+                if j is None:
+                    stored.append(nr)
+                    idx_of_raw[r] = i
+                    idx_of_stored[nr] = i
+                elif r not in idx_of_stored:
+                    # Normalisation COLLISION: this source token is new,
+                    # but its normalised form is already stored. The
+                    # normalisation created the duplicate, so do not
+                    # introduce one - keep this token in its ORIGINAL
+                    # (unnormalised) bytes (issue #92, bug 2).
+                    stored.append(r)
+                    idx_of_raw[r] = i
+                    idx_of_stored[r] = i
+                else:
+                    # Both the normalised form and the raw form are
+                    # taken - the classic SPM pair where the literal
+                    # space token was stored before the glyph token
+                    # (TinyLlama: 29871 '▁' vs 31937 ' '). Swap:
+                    # re-store the earlier token in its ORIGINAL bytes
+                    # and store this one normalised, so the single-byte
+                    # 0x20 token stays ' ' (the engine's byte coverage
+                    # and --text-prompt keep working for it).
+                    rj = raw[j]
+                    if rj != nr and rj not in idx_of_stored:
+                        del idx_of_stored[nr]
+                        del idx_of_raw[rj]
+                        idx_of_stored[rj] = j
+                        idx_of_raw[rj] = j
+                        stored[j] = rj
+                        stored.append(nr)
+                        idx_of_raw[r] = i
+                        idx_of_stored[nr] = i
+                    else:
+                        issues.append('token %d (%r) collides with token '
+                                      '%d after normalisation and no '
+                                      'original form is free'
+                                      % (i, nr, j))
+            if len(raw) > 0xFFFF:
+                # The token IDS themselves do not fit: every engine
+                # signature (hydra_engine_step, hydra_sample_token,
+                # ...) and the U16_PAIRS merge format are 16-bit (the
+                # full 32-bit token migration is a container FORMAT
+                # change, not this converter). Refuse now - in BOTH
+                # the probe and the conversion (issue #92, bug 1:
+                # Llama-3.2-3B-Instruct, vocab 128256).
+                issues.append('vocab %d tokens exceeds the 16-bit token '
+                              'format (max 65535): the engine token ids '
+                              'and the U16_PAIRS merge rules are 16-bit '
+                              '(FORMAT-V2.md 3.2.3)' % len(raw))
+            rules = []
+            skipped = 0
+            by_raw = dict(idx_of_raw)
+            by_norm = {}
+            for i, t in enumerate(stored):
+                by_norm.setdefault(normalize_token(t), i)
+
+            def tok_id(op):
+                # The GGUF merge text is the ground truth for the token
+                # STRING: resolve the operand RAW first, then by its
+                # normalised form (a token kept raw by the collision
+                # policy above is only findable raw).
+                k = by_raw.get(op)
+                if k is None:
+                    k = by_norm.get(normalize_token(op))
+                return k
+
+            if isinstance(merge_lines, list):
+                for m in merge_lines:
+                    if not isinstance(m, str) or ' ' not in m:
+                        skipped += 1
+                        continue
+                    left, _, right = m.partition(' ')
+                    li = tok_id(left)
+                    ri = tok_id(right)
+                    ti = tok_id(left + right)
+                    if li is None or ri is None or ti is None:
+                        skipped += 1  # not expressible as a token triple
+                        continue
+                    rules.append((li, ri))
+            return stored, rules, issues, skipped
+
+        final_tokens, rules, vissues, skipped = accept_vocab(
+            tokens, meta.get('tokenizer.ggml.merges'))
+        if not args.probe and vissues:
+            die(vissues[0])
+
+        if args.probe:
+            # header-only verdict: everything above was checked without
+            # touching a payload byte - including every vocab/merge
+            # acceptance check (issue #92: the probe used to return
+            # ok:true before those ran); the server uses this to offer
+            # the right import mode before spending a conversion.
+
+            import json as _json
+            all_q4_0 = all(gguf.find(n).ggml_type == gguf_reader.T_Q4_0
+                           for n in weight_names)
+            report = {
+                'ok': not vissues,
+                'architecture': arch,
+                'dim': dim,
+                'n_heads': n_heads,
+                'n_kv_heads': n_kv,
+                'layers': layers,
+                'inter': inter,
+                'vocab': vocab,
+                'experts': E,
+                'has_output_tensor': output is not None,
+                't4': {
+                    # dim % 32 == 0 is the loud-refusal condition; t4 is
+                    # the size-correct mode, all_q4_0 is the bit-exact one
+                    'ok': dim % 32 == 0,
+                    'all_q4_0': all_q4_0,
+                },
+                'source_bytes': os.path.getsize(args.in_gguf),
+            }
+            if vissues:
+                report['reason'] = vissues[0]
+                report['issues'] = vissues
+            print(_json.dumps(report))
+            return 0
+
+        trunk.add('final_norm', 3, 0x0012, 1, dim, dim * 4,
+                  prod_bytes(flat_f32(gguf, norm_t)))
+        if output is not None:
+            if args.t4:
+                trunk.add('lm_head', 9, 0x0030, 2, vocab * dim,
+                          vocab * dim * 18 // 32,
+                          prod_t4(gguf, output))
+            else:
+                trunk.add('lm_head', 9, 0x0012, 2, vocab * dim,
+                          vocab * dim * 4,
+                          prod_flat_f32(gguf, output))
+
+        # ---- vocab + merges payload (role 8, FORMAT-V2.md 3.2.3) ----
+        # (the acceptance checks ran above, BEFORE the probe return -
+        # conversion-only from here: vissues is empty by the time we
+        # get here)
         # Byte-coverage report (not a refusal): bytes without a
         # single-byte token cannot be mapped by --text-prompt; the
         # engine still refuses them per-byte with a named message.
         covered = set()
-        for t in tokens:
+        for t in final_tokens:
             b = t.encode('utf-8')
             if len(b) == 1:
                 covered.add(b[0])
@@ -803,39 +957,15 @@ def main(argv=None):
                   'the stored (normalised) token strings'
                   % (256 - len(covered),
                      ', '.join('0x%02x' % b for b in missing[:8])))
-        vocab_blob = b''.join(t.encode('utf-8') + b'\x00' for t in tokens)
+        vocab_blob = b''.join(t.encode('utf-8') + b'\x00' for t in final_tokens)
         trunk.add('vocab', 8, 0x0050, 1, vocab, len(vocab_blob),
                   prod_bytes(vocab_blob))
-        id_of = {t: i for i, t in enumerate(tokens)}
-        merges = meta.get('tokenizer.ggml.merges')
-        rules = []
-        skipped = 0
-        if isinstance(merges, list):
-            for m in merges:
-                if not isinstance(m, str) or ' ' not in m:
-                    skipped += 1
-                    continue
-                left, _, right = m.partition(' ')
-                li = id_of.get(normalize_token(left))
-                ri = id_of.get(normalize_token(right))
-                ti = id_of.get(normalize_token(left + right))
-                if li is None or ri is None or ti is None:
-                    skipped += 1  # not expressible as a token triple
-                    continue
-                rules.append((li, ri))
         if rules:
             # The merge rule format is 16-bit (left, right) token pairs
-            # (FORMAT-V2.md 3.2.3). struct.pack('<HH') would RAISE for
-            # an operand above 65535 (an uncaught traceback in the
-            # middle of the conversion, after the expensive decoding) -
-            # refuse before that point, loudly (round-13, Qodo #9).
-            big = [id for pair in rules for id in pair if id > 0xFFFF]
-            if big:
-                die('merge operands exceed the 16-bit pair format: '
-                    'token ids %s are above 65535 (vocab %d tokens); '
-                    'this converter supports up to 65535 tokens per '
-                    'merge rule' % (', '.join(str(i) for i in big[:5]),
-                                    vocab))
+            # (FORMAT-V2.md 3.2.3). Every rule here is resolvable and
+            # within the token-id domain (accept_vocab refused larger
+            # vocabularies before this point, so struct.pack('<HH')
+            # cannot raise - round-13 Qodo #9, issue #92 bug 1).
             merges_blob = b''.join(struct.pack('<HH', a, b)
                                    for a, b in rules)
             trunk.add('merges', 8, 0x0051, 1, len(rules),
