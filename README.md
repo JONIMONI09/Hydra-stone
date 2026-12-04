@@ -420,6 +420,21 @@ Local reproduction is documented in the
 gate order) and `.agents/skills/ci-triage/SKILL.md` (reading a red run
 without log access).
 
+**Caching (2026-12-04, PR #95 + fix).** The heavy C builds are cached
+with ccache (per OS, keyed on the content hash of `Makefile` + `src/`
++ `include/` + `tests/`; the compiler is wrapped via `GITHUB_PATH` so
+the Makefile is never edited) and the Python lint jobs install from
+the pinned `requirements.txt` through the pip cache. The first main
+run after a change stores the cache; later runs hit it. Both C-cache
+jobs PROVE the interception instead of assuming it:
+`tools/ccache_intercept_check.sh` verifies a hit in the ccache stats
+(probe compile) and a non-zero "Cacheable calls" count after the
+`make` build (integration), with the full stats mirrored into
+check-run annotations whenever a proof fails. The Android legs already
+run from their git caches, and CodeQL offers no cache option — both
+documented as deliberately not cached. Measured per-job before/after
+wall times: `.agents/session.md` (rounds 23/24).
+
 ## Project Structure
 
 ```

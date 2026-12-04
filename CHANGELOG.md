@@ -2,6 +2,35 @@
 All notable changes to this project, per change, are recorded here and in
 `.agents/session.md` (.agents/rules.md R2). Newest entries first.
 
+## 2026-12-04 (round 23, PR #95) — CI caches its builds and dependencies; the workflow formatter is green
+
+Phase 0 of the [PLANNING.md](PLANNING.md) sequence (owner GO 2026-12-04):
+CI stops re-downloading and re-building from scratch on every run.
+
+- **ccache for the C builds** (main-only `build-test` legs — x86, macOS,
+  sanitizer — plus the `neon-test` host leg): the ccache directory is
+  cached per OS, keyed on the content hash of `Makefile` + `src/` +
+  `include/` + `tests/`. The compiler is wrapped via `GITHUB_PATH`
+  (`~/.bin/cc` → ccache) so the Makefile is never edited; the cache is
+  saved **before** the final `make clean` and wiped exclusively with
+  `ccache -C` (O_NOFOLLOW stays intact). The first main run after the
+  change stores the cache; later main runs hit it — evidence and
+  measured per-job wall times in `.agents/session.md` (rounds 23/24).
+- **pip cache for the Python lint jobs** (`python-lint`,
+  `ai-threat-scan` in `lint.yml`): `setup-python cache: pip` against the
+  new `requirements.txt` (bandit 1.9.4, pyflakes 4.1.0, PyYAML 6.0.4 —
+  the PyPI-latest pins of 2026-12-04). The file name is load-bearing:
+  `setup-python` only matches `requirements.txt` or `pyproject.toml` —
+  the first push shipped `requirements-ci.txt` and failed in ~8 s
+  (lesson in `.agents/errors.md`).
+- **Workflow formatter green:** all 13 pre-existing yamllint findings
+  fixed (0 findings now, semantics proven with `py_compile`); the
+  formatter config is documented in `.agents/Environment.md`.
+- Deliberately **not** cached (measured first, per P0.5): the Android
+  legs already run from their git caches, and CodeQL offers no cache
+  knob in this workflow version — documented as deferred in
+  `session.md`.
+
 ## 2026-12-04 (round 21, this PR) — issue #92: the probe and the conversion can no longer disagree (big-vocab 16-bit domain, glyph-normalisation collisions)
 
 Issue #92 reported two converter bugs that had the same shape:
