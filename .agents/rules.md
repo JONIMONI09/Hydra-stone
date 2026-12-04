@@ -221,3 +221,58 @@ Safety rules (R8, R14, R25, R27, R34) > correctness rules (R5–R11) > session
 protocol (R1–R4) > documentation rules (R31, R35) > convenience. If a user request conflicts with R17
 (merge approval) or R20 (no checkout), the user's standing rule wins
 unless they explicitly override it in the same session.
+
+## 10. Tooling, background execution & environment docs (added 2026-12-04)
+
+36. **R36 — CI runs and anything slow run in the BACKGROUND, always.**
+    Owner directive 2026-12-04 ("den RUN immer im Background
+    ausführen"). The sandbox has **no cron daemon** (verified
+    2026-12-04: no `cron`/`crond`/`crontab`), so a long-lived
+    `start_process` job IS the repo's cron job:
+    - The CI monitor is `tools/ci_run_watch.sh <run_id>
+      [interval=30] [out_file]`: it polls `gh run view`, appends one
+      timestamped status line per poll to the out_file, and exits
+      0 (success/neutral) or 1 (failure/cancelled/timed out) when the
+      run settles.
+    - Start it with `start_process` (never a blocking `bash` — the
+      platform kills bash at the timeout, a background process survives
+      across turns).
+    - Read it with `get_process_output` (`wait_for: log`,
+      `wait_pattern: "watch-done"`) — never hand-rolled
+      `sleep`+poll loops in bash.
+    - Long local runs (`make test-run`, full suites, big downloads)
+      follow the same pattern: `start_process` + `get_process_output
+      wait_for: exit`.
+    - After the run settles, record the durable numbers (job wall
+      times, cache evidence, gate list) in `session.md` (R1/R2) — the
+      watch out_file lives in `/tmp` and is ephemeral by design.
+    (→ errors.md: blocking CI polls that burned whole turns / hit bash
+    timeouts)
+37. **R37 — The agent maintains its own capability inventory
+    (`.agents/tools.md`), always up to date.**
+    `.agents/tools.md` lists the platform (Arena.ai Agent Mode sandbox,
+    network allowlist, `/tmp` lifecycle, live-preview rule) and every
+    available tool with its quirks. Whenever the available tool set
+    changes — a tool appears or disappears, a limit or behaviour
+    changes — the agent updates `.agents/tools.md` in the SAME turn the
+    change becomes visible and commits it; the same duty applies to
+    `.agents/Environment.md` for sandbox facts. A stale inventory is a
+    recurring failure mode (assumed tools that do not exist, blocking
+    patterns that hit the timeout, repeated dead ends already recorded
+    in `errors.md`).
+38. **R38 — Collect background results at the END; work in the middle.**
+    Owner directive 2026-12-04 ("erst immer zum Schluss get_process
+    machen, arbeite in der Zwischenzeit weiter"). `get_process_output`
+    with a `wait_for` BLOCKS the whole turn — a wait in the middle of
+    the work sequence is idle wall time. The mandatory order inside a
+    turn:
+    1. start ALL needed background jobs first (`start_process` — CI
+       monitors per R36, long builds, long test runs),
+    2. then do EVERY independent productive step (reading, writing,
+       editing, building, testing, committing docs),
+    3. collect the background results in ONE batch at the END of the
+       turn (all monitors together), and act on them.
+    Never park a turn waiting for a background job while known work
+    remains. A monitor that outlives the turn is not an error — the
+    process keeps running; collect it in the next turn (the R36
+    out_file and the process log persist until then).

@@ -272,7 +272,19 @@ jobs:
           ln -sf "$(command -v ccache)" "$HOME/bin/cc"
           ln -sf "$(command -v ccache)" "$HOME/bin/gcc"
           echo "$HOME/bin" >> "$GITHUB_PATH"
-          ccache -s | head -3 || true
+          # Prove the interception (R25, same proof as build-test): the
+          # second probe compile must hit the cache. Without this the
+          # host build below could silently bypass ccache and the job
+          # would still be green.
+          echo 'int probe(void){return 0;}' > /tmp/ccache-probe.c
+          cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
+          cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
+          ccache -s > /tmp/ccache-proof.txt
+          sed 's/^/::notice::[ccache-proof] /' /tmp/ccache-proof.txt
+          if ! bash tools/ccache_intercept_check.sh /tmp/ccache-proof.txt; then
+            echo "::error::neon-test: ccache intercepted no compile (stats in the annotations above)"
+            exit 1
+          fi
 
       # 2026-11-01: ubuntu-latest moved to Ubuntu 26.04 (actions/
       # runner-images#14748); the old gcc-12 pin is gone from the new
@@ -396,7 +408,7 @@ jobs:
               src/hydra_engine.c src/main.c src/hydra_v2_container.c \
               src/hydra_moe.c -lm -o hydra-run-arm
           "$QEMU_AARCH64" ./hydra-run-arm parity.hydra 42 8 --json \
-              2>/dev/null > /tmp/arm.json
+            2>/dev/null > /tmp/arm.json
           python3 - << 'EOF'
           import json, sys
           x = json.load(open('/tmp/x86.json'))
@@ -404,10 +416,25 @@ jobs:
           print('x86 tokens:', x['tokens'])
           print('arm tokens:', a['tokens'])
           if x['tokens'] != a['tokens'] or x['state'] != a['state']:
-              print('FAIL: scalar and NEON paths disagree', file=sys.stderr)
-              sys.exit(1)
+            print('FAIL: scalar and NEON paths disagree', file=sys.stderr)
+            sys.exit(1)
           print('OK: scalar and NEON paths are bit-identical')
           EOF
+
+      # The host `make all` above must have gone through the ccache
+      # wrapper - without this, the neon-test ccache could be
+      # decoration (R25). Same version-tolerant check as build-test.
+      - name: Prove the host build used ccache
+        run: |
+          ccache -s > /tmp/ccache-build.txt
+          sed 's/^/::notice::[ccache-build] /' /tmp/ccache-build.txt | head -30
+          if grep -Eq '^[[:space:]]*Cacheable calls:[[:space:]]*[1-9]' /tmp/ccache-build.txt \
+             || grep -Eqi 'called for compile:[[:space:]]*[1-9]' /tmp/ccache-build.txt; then
+            echo "ok: the host make build was intercepted by ccache"
+          else
+            echo "::error::ccache saw no compiles from the host build - the make path bypasses the wrapper"
+            exit 1
+          fi
 
       - name: Upload failure logs
         if: failure()
@@ -504,10 +531,12 @@ jobs:
           echo 'int probe(void){return 0;}' > /tmp/ccache-probe.c
           cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
           cc -c /tmp/ccache-probe.c -o /tmp/ccache-probe.o
-          ccache -s | sed -n '1,12p'
-          ccache -s | grep -Eqi 'hit rate +[1-9]' \
-            || { echo "::error::ccache intercepted no compile (no hit in stats) - the cc/gcc wrapper is not in the compiler path"; exit 1; }
-          echo "ok: cc is routed through ccache (second probe compile hit the cache)"
+          ccache -s > /tmp/ccache-proof.txt
+          sed 's/^/::notice::[ccache-proof] /' /tmp/ccache-proof.txt
+          if ! bash tools/ccache_intercept_check.sh /tmp/ccache-proof.txt; then
+            echo "::error::ccache intercepted no compile - the cc/gcc wrapper is not in the compiler path (stats in the annotations above)"
+            exit 1
+          fi
 
       - name: Build engine + tests
         run: |
@@ -532,6 +561,23 @@ jobs:
             echo "::error::build-test: 'make test' failed on $(uname -m)"
             tail -n 80 /tmp/hydra-build.log \
               | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            exit 1
+          fi
+
+      # The probe above only proves the shim is on PATH; this proves
+      # `make` itself compiles THROUGH the wrapper (R25 end to end).
+      # ccache 4.x prints "Cacheable calls: N / M"; 3.x printed
+      # "Called for compile: N" - both accepted (the runner images
+      # ship 4.x as of 2026-12-04).
+      - name: Prove the build used ccache
+        run: |
+          ccache -s > /tmp/ccache-build.txt
+          sed 's/^/::notice::[ccache-build] /' /tmp/ccache-build.txt | head -30
+          if grep -Eq '^[[:space:]]*Cacheable calls:[[:space:]]*[1-9]' /tmp/ccache-build.txt \
+             || grep -Eqi 'called for compile:[[:space:]]*[1-9]' /tmp/ccache-build.txt; then
+            echo "ok: the make build was intercepted by ccache"
+          else
+            echo "::error::ccache saw no compiles from the build - the make path bypasses the wrapper"
             exit 1
           fi
 

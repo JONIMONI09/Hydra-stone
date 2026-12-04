@@ -17,6 +17,28 @@ guessing. All techniques below were verified on live runs
   blocked (this sandbox cannot fetch them: `gh api .../logs` and
   artifact zip downloads die with a token/EOF error).
 
+## Step 0 — A RUNNING run: monitor in the background, collect at the end (R36/R38)
+
+Never block the turn on a live run. The repo's CI "cron job" (the
+sandbox has no cron daemon — `start_process` is the mechanism):
+
+```bash
+# start via start_process, NEVER a blocking bash command:
+bash tools/ci_run_watch.sh <run_id> [interval=30] [/tmp/ci-run-<run_id>.log]
+```
+
+It polls `gh run view <run_id>`, appends one timestamped status line
+per poll to the out_file, and exits 0 (success/neutral) or 1
+(failure/cancelled/timed out) when the run settles. Per R38: start it
+FIRST, do all independent work in between, and collect it with
+`get_process_output` (`wait_for: log`, `wait_pattern: "watch-done"`)
+in the LAST step of the turn. A monitor that outlives the turn keeps
+running — collect it next turn. In-progress runs already publish
+annotations as steps emit them, so Step 2 works while the run is still
+live. After the run settles, record the durable numbers (job wall
+times, cache evidence) in `.agents/session.md` — the out_file is
+ephemeral (`/tmp`).
+
 ## Step 1 — Map the run before reading anything
 
 ```bash

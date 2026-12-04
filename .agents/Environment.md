@@ -633,3 +633,43 @@ Measured in this sandbox segment (Debian 12 container, E2B-style):
    reported in chat via `gh` CLI + the runs API, as the owner directed
    ("if not, continue normally"). Linear IS connected and used for
    task management.
+
+## 2026-12-04 (round 24) — background-execution model of the harness (R36/R38)
+
+Measured in this sandbox segment (Debian 12, E2B-style), now codified as
+rules R36/R38:
+
+1. **There is NO cron daemon** (measured 2026-12-04): `which cron
+   crond crontab` → none; no cron process in `ps`. "Cron jobs" in this
+   sandbox = long-lived `start_process` background processes, which
+   survive across turns. The repo's CI "cron job" is
+   `tools/ci_run_watch.sh <run_id> [interval=30] [out_file]` (polls
+   `gh run view`, appends timestamped status lines to the out_file,
+   exits 0/1 when the run settles).
+2. **`bash` commands are killed at their timeout** (default 30 s, max
+   1800 s) — a blocking `gh run watch` / `sleep` poll loop inside bash
+   loses the command at the timeout. `start_process` jobs are NOT
+   killed and keep running across turns. (Errors & dead ends 2026-12-04:
+   three blocking polls burned whole turns, one aborted mid-watch.)
+3. **`get_process_output` with `wait_for` blocks the whole turn** (max
+   `wait_timeout` 180 s) → per R38: start background jobs first, do all
+   independent work in between, collect everything in one batch at the
+   END of the turn.
+4. **Live preview:** any process bound to `0.0.0.0:<port>` is proxied
+   to the user at `https://<port>-<sandboxId>.e2b.app`. The user's
+   browser is not this sandbox — browser-facing code uses relative
+   URLs only.
+5. Egress allowlist re-confirmed 2026-12-04: `github.com`,
+   `codeload.github.com`, `api.github.com`, `registry.npmjs.org`,
+   `pypi.org`, `files.pythonhosted.org` (everything else blocked, as
+   recorded above).
+6. **ccache 4.x stats format (measured from the ccache source,
+   2026-12-04, master `src/ccache/core/statistics.cpp`):**
+   `ccache -s` prints ratio lines — `Cacheable calls: 2 / 2
+   (100.00%)`, `  Hits: 1 / 2 (50.00%)`, `    Direct: 1 / 1
+   (100.00%)` — and the 3.x `Hit rate: N.NN %` line no longer
+   exists. The repo's version-tolerant proof for this:
+   `tools/ccache_intercept_check.sh`. Runner ccache installs:
+   ubuntu-latest via apt, macos-latest via brew (both 4.x as of
+   2026-12-04). No local ccache in this sandbox (apt blocked) —
+   the check is verified with fixture stats files instead.

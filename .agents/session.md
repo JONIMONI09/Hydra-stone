@@ -2238,3 +2238,158 @@ the ID stream must stay bit-identical (I1/I3).
   cache SAVE (evidence in the ccache/pip step logs), main run 2 =
   cache HIT — the AFTER numbers for P0.5 get recorded there (P0
   acceptance), then P0 checkboxes flip in PLANNING.md.
+
+## Round 2026-12-04 (round 24: P0 merged — main-run evidence, the ccache 4.x proof fix, R36/R37/R38 background rules, P1.9 root cause + fix)
+
+**Session start (R33):** 2026-12-04 (branch `arena/18c6ce18-bestai`).
+Read: `.agents/session.md` (rounds 22+23), `.agents/errors.md` (top
+entries), `.agents/rules.md`, `.agents/Environment.md`,
+`PLANNING.md` (P0/P1 sections), `src/main.c` (bench + decode loop +
+CLI parsing), `include/hydra_moe.h` (full), `src/hydra_moe.c`
+(decode_token + vocab codec), `tools/text_prompt_check.sh`,
+`tools/make_model.py` (fixture vocab), `.github/workflows/ci.yml`
+(ccache steps), `Makefile`, `.agents/skills/ci-triage/SKILL.md`.
+
+### P0 merged — main run 1 evidence (owner merged PR #95, 83a3582, 20:23 UTC)
+
+Three runs on the merge commit (one per workflow, as established
+round 23): CI 47418109596, Lint & Security 47418109503, Release
+47418109846 (+ VibeWorks + a "Graph Update: pip" auto-run).
+
+Per-job wall times, BEFORE (run 47408433033) → run 1:
+
+| Job | BEFORE | run 1 | note |
+|---|---|---|---|
+| neon-test (aarch64 cross) | 0.42 min | 0.53 min | COLD ccache (first save) + new intercept-proof probe; HIT numbers come with the next main run |
+| build-test (ubuntu) | 0.55 min | **FAIL in 10 s** | ccache proof step (root cause below) |
+| build-test (macos) | 0.73 min | **FAIL in 27 s** | same |
+| android-apk (CI run) | 3.95 min | 5.72 min | warm SDK cache; runner variability, no ccache involved |
+| lint | 0.85 min | 0.83 min | |
+| llama-pin | 0.60 min | 0.60 min | |
+| jni / portability / gpu-bench | 0.25/0.13/0.07 min | 0.13/0.12/0.10 min | |
+| Python tools (lint run) | 0.17 min | 10 s | pip cache COLD (first save) |
+| AI threat scan (lint run) | 0.50 min | 19 s | pip cache COLD (first save) — faster anyway |
+| Release: Android APK | 8.35 min | 6.78 min | warm cache; variability |
+
+ccache SAVE in run 1: the Save step ran only where `success()` held —
+neon-test saved (the host `make all` compile set), the two build-test
+legs died before their Save step, so their caches were NOT published
+(by design: a failed job must not publish a cache).
+
+### Main run 1 failure — the ccache proof step (root cause + fix)
+
+- **Symptom:** both build-test legs failed at "Install ccache + prove
+  the wrapper intercepts": `::error::ccache intercepted no compile
+  (no hit in stats) - the cc/gcc wrapper is not in the compiler
+  path`. The interceptor wiring (symlink + GITHUB_PATH) could not be
+  the cause by the neon-test exclusion argument alone — which is
+  exactly why the fix below ADDS the missing proof there.
+- **Root cause (measured against the ccache source, 2026-12-04):**
+  the proof grepped `ccache -s` for `hit rate +[1-9]` — a **ccache
+  3.x** line. ccache 4.x (what the 2026 runners ship: Ubuntu 26.04
+  apt, macOS brew) prints a ratio table instead (`Hits: 1 / 2
+  (50.00%)`, `Direct: 1 / 1 (100.00%)`); `core/statistics.cpp` in
+  4.x master contains no "Hit rate" string at all. The regex could
+  never match → the proof always failed. It had never executed in CI
+  before: build-test is main-only and every PR-tier run skipped it.
+  (R25's own lesson, violated by a brand-new step: a proof that
+  never runs is decoration.)
+- **Fix (this round):**
+  1. `tools/ccache_intercept_check.sh` — version-tolerant check
+     (accepts the 4.x `Hits:` ratio line OR the 3.x `Hit rate:`
+     line; dumps the stats on failure). Locally verified against 4
+     fixture stats files (4.x hit / 4.x no-hit / 3.x hit / missing
+     file → exit 0/1/0/2).
+  2. build-test proof now writes the FULL `ccache -s` into check-run
+     annotations before deciding — a future failure is
+     self-diagnosing through the only readable channel.
+  3. `neon-test` got the SAME probe proof in its install step (it
+     previously had none — its ccache could have been dead
+     decoration).
+  4. Both jobs gained a "Prove the build used ccache" integration
+     step after the host `make` (stats must show non-zero
+     "Cacheable calls" / "Called for compile") — the probe proves
+     the shim is on PATH, the integration check proves `make`
+     compiles THROUGH it.
+- **Consequence for the AFTER numbers:** run 1 is NOT the
+  P0-acceptance baseline for build-test (both legs red). The
+  effective "run 1" (cold SAVE + timings) is the first GREEN main
+  run after the fix merge; the HIT numbers land with the NEXT main
+  run (the P1 merge). P0 checkboxes flip then (repo convention:
+  merged + all gates green). The fix goes out as its own small PR
+  (P0 is not done until its main run is green).
+
+### New agent rules (owner directives, 2026-12-04 evening)
+
+Owner asked for (1) a cron job with runs ALWAYS in the background,
+(2) all rulesets adapted so an agent can/must keep this knowledge
+current, (3) the wait for background results moved to the END of the
+work. Codified:
+
+- **R36 (rules.md §10):** CI runs and anything slow run in the
+  BACKGROUND, always — `start_process` + `tools/ci_run_watch.sh`
+  (the repo's "cron job"; the sandbox has NO cron daemon — verified
+  with `which cron crond crontab` + `ps`).
+- **R37:** the agent maintains `.agents/tools.md` (platform + full
+  tool inventory with quirks) and updates it in the SAME turn the
+  tool set changes. CREATED this round.
+- **R38:** collect background results at the END of the turn, work in
+  the middle — a `get_process_output` wait blocks the whole turn.
+- `.agents/Environment.md`: round-24 section (harness background
+  model, live-preview rule, no crond, ccache 4.x format).
+- `ci-triage` SKILL: new Step 0 (monitor a live run in the
+  background; annotations are readable while the run is in progress).
+
+### P1.9 — the [Text-out] truncation: root cause found + fixed (P1 content, committed with the P1 PR)
+
+- **Root cause (reproducible on the deterministic fixture — no owner
+  model needed):** in `run_moe_file()` the per-token append wrote a
+  NUL separator after EVERY token (`out_text[out_len++] = 0`), so
+  out_text was `"tok0\0tok1\0..."`. Every NUL-terminated consumer
+  (`printf("%s")` on the [Text-out] line, `json_print_string` for
+  the JSON `generated_text`) stopped at the FIRST token → exactly
+  the reported symptom (full [Tokens] line, [Text-out] = first token
+  only, on every multi-token run). **H1 confirmed, H2 discarded**;
+  the 1024-byte `tbuf` cap and `hydra_moe_decode_token` itself were
+  innocent (their -1 paths are separate and remain, now counted).
+- **Fix (`src/main.c`):** append token bytes WITHOUT separators (BPE
+  token strings tile the source text exactly), single NUL after the
+  loop; failed decodes are counted and reported loudly
+  (`[Text-out]: WARNUNG: N von M Token dekodiert (erster Drop am
+  Index i, Token id t)`); the JSON gains `text_decoded` /
+  `text_skipped`. The ID stream is untouched (I1/I3: display-only
+  fix).
+- **Regression (falsifiable, pinned):** `tools/text_prompt_check.sh`
+  section 7 — the deterministic 8-token stream `0 6 6 6 6 6 6 6`
+  must print `[Text-out]: acdcdcdcdcdcdcd` (pre-fix it printed
+  `[Text-out]: a` — one char); the JSON twin carries the full text
+  plus `text_decoded=8`, `text_skipped=0`. Gate green locally
+  (2026-12-04).
+
+### State at this round's commit (P0-fix PR)
+
+- [x] ccache check script: 4/4 local fixture cases (4.x hit / 4.x
+  no-hit / 3.x hit / missing file → exit 0/1/0/2).
+- [x] `make` (hydra-run) + `gcc -std=c99 -fsyntax-only -Wall
+  -Wextra -Werror` over all four C files: OK.
+- [x] full local `make test-run` (background job, `set -e` chain,
+  exit 0, LOCAL-VERIFY-OK 2026-12-04): hydra-test 234/0,
+  jni-batch 128/0, large-model 7/0, hydra2-test 152/0,
+  hydra-moe-test 216/0, gguf suites green (baseline counts stand —
+  no converter change this round), `text_prompt_check` ok (incl. the
+  new P1.9 section 7).
+- [x] workflow gates over the changed ci.yml: yamllint 0 findings,
+  workflow_yaml_check ok (5 workflow files + negative control),
+  actionlint ok (4 workflow files + negative control).
+- [ ] P0-fix PR pushed + CI (lint tier) green → owner merge → first
+  GREEN main run = P0 "run 1" baseline + SAVE evidence; next main
+  run (P1 merge) = HIT numbers → P0 checkboxes flip.
+- [ ] P1 (PR after the P0 fix): P1.1 `--threads` (pthreads, N=1 =
+  no pool), P1.2 row-parallel matvec (F32 + Q4_0 dequant-fused,
+  within-row source order → bit-identical by construction), P1.3
+  expert-parallel FFN, P1.4 conditional head parallelism, P1.5
+  expert cache LRU (default 256 MB, load-time budget refusal),
+  P1.6 parity tests (1/2/4 threads × cache on/off, all fixtures),
+  P1.7 `--bench` fields (tokens/s, load ms, peak RSS via
+  getrusage, thread count, --json parity), P1.8 gates + R21
+  baseline. P1.9 (above) already implemented locally.

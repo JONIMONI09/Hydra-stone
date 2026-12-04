@@ -1,11 +1,12 @@
 # Master Plan — GPU, Multithreading & Format Upgrades
 
-> **Status: P0 IN FLIGHT — P1–P4 approved, start after the previous
-> phase is merged (one PR per phase, owner merges, R17/R18).**
+> **Status: P0 MERGED (PR #95 → `main` 83a3582, 2026-12-04) — P1 IN
+> FLIGHT (multithreading + expert cache + `--bench` + the P1.9 text-out
+> bug), P2–P4 approved: one PR per phase, owner merges (R17/R18).**
 > The planning protocol (§0) is complete; the owner gave the explicit GO
 > for the full sequence on 2026-12-04 (answers to §9 recorded below).
 > Branch: `arena/18c6ce18-bestai` · created: 2026-12-04 · owner decisions:
-> §2. Companion log: `.agents/session.md` (round 22 + 23 sections).
+> §2. Companion log: `.agents/session.md` (rounds 22 + 23 + 24).
 > This file is the **single checkable plan**: one PR per phase (R18), the
 > owner merges (R17), every phase is measured, never claimed (R32).
 

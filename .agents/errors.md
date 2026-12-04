@@ -3,6 +3,52 @@
 > Every error gets an entry immediately, with symptom, cause, fix and
 > prevention. Newest entries at the top.
 
+## 2026-12-04 (round 24, P0) — the ccache proof grepped the 3.x stats format; a main-only proof step had never executed
+
+- **Symptom:** first main run after the P0 merge (47418109596): BOTH
+  build-test legs (ubuntu + macOS) failed in 10/27 s at the new
+  "Install ccache + prove the wrapper intercepts" step with
+  `::error::ccache intercepted no compile (no hit in stats) - the
+  cc/gcc wrapper is not in the compiler path` — the step that exists
+  to prove exactly that the wrapper works. neon-test (which also got
+  a ccache restore/save) passed, because it had NO proof step at
+  all.
+- **Cause:** the proof grepped `ccache -s` output for
+  `hit rate +[1-9]` — a line that only exists in **ccache 3.x**.
+  The 2026 runners install **ccache 4.x** (Ubuntu 26.04 via apt,
+  macOS via brew), whose `ccache -s` prints a ratio table (`Hits: 1
+  / 2 (50.00%)`, `Direct: 1 / 1 (100.00%)`). Verified against the
+  ccache source (master, `src/ccache/core/statistics.cpp`): no
+  "Hit rate" string anywhere in 4.x. The regex could never match,
+  so the proof failed deterministically on both runners.
+  Aggravating factor: build-test is main-only, so every PR-tier run
+  skipped the job and the proof had NEVER executed in CI — a
+  main-only step is an untested code path until the first main run.
+  (This is R25's own lesson violated by a brand-new step: a proof
+  that never runs is decoration.)
+- **Fix:** (1) `tools/ccache_intercept_check.sh` — version-tolerant
+  check (accepts the 4.x `Hits:` ratio line OR the 3.x `Hit rate:`
+  line; on failure dumps the stats). Locally verified against 4
+  fixture stats files (4.x hit / 4.x no-hit / 3.x hit / missing
+  file → exit 0/1/0/2). (2) The build-test proof now writes the
+  FULL `ccache -s` into check-run annotations before deciding, so a
+  future failure is self-diagnosing through the only readable
+  channel (the log/blob hosts are blocked from the sandbox). (3)
+  neon-test got the same probe proof in its install step (it
+  previously had none — its ccache could have been silent
+  decoration). (4) Both jobs gained a "Prove the build used ccache"
+  integration step after the host `make` (stats must show non-zero
+  "Cacheable calls" / "Called for compile") — the probe proves the
+  shim is on PATH, the integration check proves `make` compiles
+  THROUGH it.
+- **Prevention:** (1) Any check that parses a tool's output format
+  must be verified against that tool's ACTUAL installed version's
+  output (source or docs), never a remembered format. (2) A PR that
+  touches main-only CI steps needs a post-merge verification pass —
+  the lint tier cannot see them. (3) Every cache mechanism in this
+  repo carries an interception proof (R25); a cache without a proof
+  is decoration.
+
 ## 2026-12-04 (round 23, P0) — setup-python's pip cache rejects a non-standard lockfile name (`requirements-ci.txt`)
 
 - **Symptom:** PR #95 first push (run 47412605146): `python-lint` and
