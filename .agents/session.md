@@ -1870,3 +1870,137 @@ No conflict markers remain (`grep '^<<<<<<<'` over the tree: none).
 **Open:** the backup branch is local only - pushing it would require checking it
 out (R20) and the authenticated push sends the current HEAD. The working branch
 carries the merge, so the backup is a session-local safety net.
+
+## Round 21 (2026-12-04) — issue #92: probe/conversion disagreement (big-vocab U16, glyph-collision duplicates)
+
+**Session start (R33):** 2026-12-04 (branch `arena/18c6ce18-bestai`,
+base main `c210eb1`). Read: AGENTS.md, .agents/session.md (current
+round = the freebuff 2026-11-27 reconciliation section),
+.agents/errors.md (top entries), .agents/rules.md (R1-R35 incl. the
+new R34 untrusted-input / R35 machine-valid docs), .agents/user.md,
+.agents/Environment.md (Arena section), skills session-workflow +
+engine-ci-verify + ci-triage, issue #92 (body, no comments),
+server.js probeV2, tools/gguf_to_hydra2.py (probe + vocab/merges),
+tools/gguf_to_hydra2_test.py (builders + must_fail conventions),
+src/hydra_moe.c moe_load_vocab/moe_load_merges, include/hydra_model.h
+(token width).
+
+**State check (what changed since my merge 48b4608):** freebuff
+security round (sub-agent team, AI-threat scanner, R34/R35,
+ai-threat-scan CI job, tools/bf16.py + gguf_reader.py refactor)
+merged via PR #90 (a2f182e + docs), dependabot minimatch via #91.
+Main `c210eb1`, runs green. Open issue: #92 "Bugs and requests" —
+two converter bugs (both probe says ok:true, conversion fails).
+
+**Issue #92 analysis (measured, not guessed):**
+- **Bug 1 (Llama-3.2-3B, vocab 128256):** merge operands > 65535
+  cannot fit the U16_PAIRS format (FORMAT-V2 3.2.3). The conversion
+  refuses loudly (round-13 Qodo #9, tested: `merge-u16-overflow`),
+  BUT the probe never checks vocab/merges — it returns before the
+  vocab section runs (probe return at ~line 693, vocab checks at
+  ~line 746) → reports ok:true for an unconvertible file.
+  Deeper: the C engine is uint16_t-token throughout (every
+  hydra_engine_* / hydra_moe_* signature, CLI, web 0xFFFF clamp,
+  Android jint) — vocab > 65535 is structurally unsupported; a real
+  fix is a 32-bit-token migration (U32_PAIRS is only the merges
+  half of it). That is a major migration, NOT this round. The issue
+  itself scopes the interim fix: "--probe should also check for
+  vocab > 65535 ... so it does not report ok:true".
+- **Bug 2 (TinyLlama, vocab 32000):** SentencePiece vocab contains
+  BOTH U+2581 (glyph, id 29871) and literal ' ' (id 31937).
+  normalize_token() maps ▁→' ' for EVERY token before the duplicate
+  check → 'token 31937 (\' \') duplicates token 29871' — a collision
+  INTRODUCED by normalisation. Issue requirement: real duplicates
+  still refused; normalisation must not introduce collisions — keep
+  the original byte string for the colliding token; probe and
+  conversion must agree.
+- **Collision resolution design (covers the real TinyLlama order
+  in BOTH directions):** process tokens in id order, tracking
+  seen_raw (true-duplicate detection on the SOURCE strings) and
+  seen_final (the stored strings the engine requires unique):
+  1. raw already seen → true duplicate → refuse (message format
+     unchanged: "token N (...) duplicates token M").
+  2. normalised form collides with stored Z, and this token's RAW
+     string differs from Z and is not stored → store the raw string.
+  3. normalised form collides and the raw string also collides (the
+     literal-space vs glyph-space case), BUT Z was stored
+     normalised and Z's raw (glyph) string is free → re-store Z in
+     its raw form, store this token normalised (the byte-0x20 token
+     keeps ' ' so --text-prompt/byte-coverage stays intact).
+  4. otherwise → unresolvable → refuse (loud, new message).
+  Merge operands are looked up RAW-first, normalised-fallback (the
+  GGUF merge text is the ground truth; today only the normalised
+  form is tried, which would miss a token kept raw).
+- **Probe/conversion agreement:** the shared acceptance function
+  (final tokens + rules + issues) runs BEFORE the probe return; the
+  conversion dies on the first issue (existing messages preserved,
+  incl. the '16-bit' substring the test pins), the probe reports
+  ok:false + reason + all issues. New vocab-domain check
+  (vocab > 65535 → '16-bit' message, fires before the per-rule scan
+  which subsumes it). server.js probeV2 surfaces report.reason
+  instead of the generic 'probe refused the file'.
+
+**Plan (acceptance: every refusal/acceptance proven by a test that
+turns red on the pre-fix behaviour):**
+1. gguf_to_hydra2.py: shared acceptance fn + collision-aware
+   normalisation + vocab-domain check + raw-first merge lookup;
+   probe reports ok:false + reason; conversion messages preserved.
+2. server.js: probeV2 surfaces the reason.
+3. tests (tools/gguf_to_hydra2_test.py): probe helper; big-vocab
+   probe refusal + conversion/probe agreement on the existing
+   bigtok file; glyph-collision converts in BOTH token orders with
+   stored vocab {a,' ','▁'} + engine run; true-glyph-duplicate
+   still refused; probe agrees on the duplicate refusal; existing
+   suite stays green (duplicate-token, merge-u16-overflow, glyphs).
+4. Docs: FORMAT-V2.md §3.2.3 16-bit vocab domain note; CHANGELOG;
+   session/errors per protocol.
+5. Gates: gguf test suite, pyflakes+bandit (exact CI), eslint,
+   server_test.js, make+test-run, ai-threat-scan (new CI job),
+   docs/session checks.
+6. Linear PRO-67 (issue #92), PR when green, CI watch, chat report.
+
+**Implementation (round 21):**
+- `tools/gguf_to_hydra2.py`: new `accept_vocab()` = the single source
+  of truth for every vocab/merge acceptance check; runs BEFORE the
+  probe return. Conversion dies on issues[0] (round-13 wordings
+  preserved), probe reports ok:false + reason + issues. Checks:
+  empty/NUL (on the stored form), true duplicates (source-string
+  equality, message unchanged), normalisation collisions (keep the
+  original bytes for the colliding token; in the SPM glyph/space pair
+  the 0x20 token keeps ' ' in BOTH token orders), vocab > 65535
+  ("exceeds the 16-bit token format"), merge operands raw-first then
+  normalised-fallback. The old per-rule 16-bit scan is subsumed by
+  the vocab-domain check (if vocab <= 65535 no operand can exceed).
+- `server.js`: probeV2 surfaces report.reason (the import handler
+  already interpolated it into the 400).
+- `tools/gguf_minimal_llama.py`: `--vocab N` (distinct synthetic
+  padding tokens) + `--dup-token` (true duplicate of token 0) fixture
+  flags; default fixture unchanged (99 tokens, same bytes as before).
+- Tests: converter section 10 (12 checks: probe==conversion on the
+  big-vocab + duplicate files, good fixture still ok, both collision
+  orders convert with original bytes kept and RUN in the engine,
+  true-glyph-duplicate refuses in probe AND conversion, raw-first
+  merge rule [0,2] proof) + 2 server tests (both refusal reasons
+  reach the client, refused import leaves no model).
+- Docs: FORMAT-V2.md §3.2.3 16-bit token domain paragraph [SPEC];
+  converter docstring (VOCAB ACCEPTANCE + extended LOUD REJECTIONS);
+  CHANGELOG round-21 entry (and the three 2026-10-25 date fixes:
+  CHANGELOG R20 heading + info.md verified line now 2026-11-25);
+  errors.md EPIPE entry.
+
+**EPIPE finding (measured, see errors.md):** the two new server tests
+failed deterministically in the FULL suite (EPIPE before the request
+ever reached the import route) but passed in isolation — an earlier
+suite test (413-drain/429 family) legitimately leaves a closed
+connection in undici's GLOBAL pool, which the next fetch can be
+handed; which victim gets it is timing luck. The server behaviour is
+legal (delayed FIN after a keep-alive request) — the round-19
+drain/close design stays. The two tests now POST on fresh sockets
+(`postImportFresh`, http.request agent:false); 3/3 consecutive full
+suite runs green (63/63).
+
+**Decision (documented, issue #92 bug 1):** the full 32-bit-token
+migration (U32_PAIRS + 32-bit engine signatures end to end) is a
+FORMAT change — NOT this round. The issue's scoped fix (probe and
+conversion agree; big-vocab refused loudly) is implemented and
+tested; FORMAT-V2.md §3.2.3 now states the 16-bit domain explicitly.

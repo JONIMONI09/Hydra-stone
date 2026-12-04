@@ -3,6 +3,39 @@
 > Every error gets an entry immediately, with symptom, cause, fix and
 > prevention. Newest entries at the top.
 
+## 2026-12-04 (round 21) — undici's global pool hands a closed connection to the next request (EPIPE before the route) — the client-side remainder of the round-19 bug class
+
+- **Symptom:** the two new issue-#92 server tests (35 MiB and 0.5 MiB
+  v2 imports) failed deterministically in the FULL suite with
+  `TypeError: fetch failed` / `cause=EPIPE`, but passed in isolation
+  and in a fresh node process. Server-side instrumentation proved the
+  requests NEVER reached the import route (no handler log line) — the
+  socket died at the transport layer.
+- **Cause:** an earlier suite test (the 413-drain / 429 family —
+  legitimate server behaviour, round 19) leaves a connection in
+  undici's GLOBAL fetch pool whose FIN arrives after the pool already
+  returned the connection to the next `fetch`. The next request is
+  written into that closing socket and fails with EPIPE before a byte
+  reaches the route. Which victim request gets it is timing/luck, so
+  it looks like "my new test is broken" when it is a pre-existing
+  pool race. (Verified: same two tests on fresh sockets —
+  `http.request` with `agent: false` — pass 3/3 consecutive full
+  suite runs.)
+- **Fix (workaround in the tests, this round):** `postImportFresh()`
+  in `tools/server_test.js` posts the two issue-#92 fixtures on a
+  fresh TCP connection per request. The import CONTRACT is what is
+  under test; the transport must not add a second variable. The
+  SERVER is not changed: answering a keep-alive request and closing
+  with a delayed FIN is legal HTTP, and changing the drain/close
+  design would regress the round-19 fixes.
+- **Prevention:** any NEW server test that must be deterministic
+  (especially large uploads, or any test positioned right after a
+  drain/close test) should not assume the global fetch pool is in a
+  clean state — use a fresh connection. And: when a fetch fails with
+  EPIPE, instrument the ROUTE before blaming the request — "never
+  reached the handler" is the fingerprint of a dead pooled socket,
+  not of a server bug.
+
 ## 2026-11-09 (round 19) — early rejection reset the socket while the client was still sending (413 upload, 400 readBody) — three layers of the same bug
 
 - **Symptom (layer 1):** `node tools/server_test.js` failed

@@ -183,7 +183,7 @@ class LCG:
         return ((self.s >> 11) / float(1 << 53) * 2.0 - 1.0) * scale
 
 
-def build(seed, dtype='f32', dim=64, ffn=192):
+def build(seed, dtype='f32', dim=64, ffn=192, vocab=0, dup_token=False):
     w = Writer()
     rng = LCG(seed)
 
@@ -199,6 +199,20 @@ def build(seed, dtype='f32', dim=64, ffn=192):
     chars = [chr(c) for c in range(32, 127)]
     specials = ['<unk>', '<s>', '</s>', '<pad>']
     tokens = chars + specials
+    if vocab > len(tokens):
+        # Distinct synthetic padding tokens ('t%06d'): the issue #92
+        # tests need a vocabulary ABOVE the engine's 16-bit domain
+        # (128256 for Llama-3.2-3B-Instruct) without downloading a
+        # real model - the refusal is checked on the vocab size, the
+        # weights stay the same random LCG fixture.
+        tokens = tokens + ['t%06d' % i for i in range(len(tokens), vocab)]
+    if dup_token:
+        # A TRUE duplicate (source stores the same string twice): the
+        # issue #92 tests need the probe/conversion refusal end to
+        # end; the collision case (two DIFFERENT tokens) is covered
+        # at converter level, a real SPM file keeps distinct raw
+        # strings.
+        tokens = tokens + [chars[0]]
     scores = [float(-i) for i in range(len(tokens))]
     # token_type enum of the pinned build (llama.h): UNDEFINED=0,
     # NORMAL=1, UNKNOWN=2, CONTROL=3, USER_DEFINED=4, UNUSED=5, BYTE=6.
@@ -206,7 +220,8 @@ def build(seed, dtype='f32', dim=64, ffn=192):
     # tokens - UNKNOWN ones are dropped, which is why a file that
     # mislabels them can never print text); <unk>/<s>/</s>/<pad> are
     # CONTROL, like in real llama.cpp conversions.
-    types = [1] * len(chars) + [3] * len(specials)
+    types = [1] * len(chars) + [3] * len(specials) \
+        + [1] * (len(tokens) - len(chars) - len(specials))
     unk, bos, eos, pad = len(chars), len(chars) + 1, len(chars) + 2, len(chars) + 3
 
     w.s('general.architecture', 'llama')
@@ -288,8 +303,21 @@ def main():
                     choices=('f16', 'f32', 'q40', 'q41'), default='f32',
                     help='weight dtype (f32 is the verified llama.cpp '
                          'smoke; q40/q41 store Q4_0/Q4_1 blocks)')
+    ap.add_argument('--vocab', type=int, default=0,
+                    help='pad the vocabulary to this many distinct '
+                         'tokens (issue #92: > 65535 exercises the '
+                         '16-bit token-domain refusal; default 0 '
+                         'keeps the 99-token smoke fixture)')
+    ap.add_argument('--dup-token', action='store_true',
+                    help='append a TRUE duplicate of token 0 (issue '
+                         '#92: exercises the duplicate refusal end to '
+                         'end; default off keeps the fixture legal)')
     args = ap.parse_args()
-    raw = build(args.seed, dtype=args.dtype)
+    if args.vocab < 0 or args.dup_token and args.vocab:
+        ap.error('--vocab must be >= 0 and cannot be combined with '
+                 '--dup-token')
+    raw = build(args.seed, dtype=args.dtype, vocab=args.vocab,
+                dup_token=args.dup_token)
     with open(args.out, 'wb') as fh:
         fh.write(raw)
     # Self-verify with our own reader if it is importable (stdlib path).

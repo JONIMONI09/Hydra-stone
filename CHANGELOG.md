@@ -2,7 +2,64 @@
 All notable changes to this project, per change, are recorded here and in
 `.agents/session.md` (.agents/rules.md R2). Newest entries first.
 
-## 2026-10-25 (round 20, this PR) — web console can now pin the sampler seed; full surface parity verified + info.md
+## 2026-12-04 (round 21, this PR) — issue #92: the probe and the conversion can no longer disagree (big-vocab 16-bit domain, glyph-normalisation collisions)
+
+Issue #92 reported two converter bugs that had the same shape:
+`--probe` said `ok:true`, then the conversion died. Both are fixed by
+making the probe and the conversion run the SAME acceptance function
+(`accept_vocab()` in `tools/gguf_to_hydra2.py`) — the probe used to
+return before any vocab/merge check ran at all.
+
+- **Bug 1 (Llama-3.2-3B-Instruct, vocab 128256):** the engine's token
+  ids are 16-bit end to end (every `hydra_engine_*` signature, the
+  sampling paths, and the `U16_PAIRS` merge format — FORMAT-V2.md
+  3.2.3), so a vocabulary above 65535 cannot be expressed at all. The
+  converter now refuses it loudly in BOTH directions ("vocab N tokens
+  exceeds the 16-bit token format (max 65535)"), and the probe
+  reports `ok:false` with that reason. The full 32-bit-token
+  migration (a `U32_PAIRS` type, 32-bit engine signatures) is
+  documented in FORMAT-V2.md §3.2.3 as a FORMAT change, not this
+  round.
+- **Bug 2 (TinyLlama-1.1B-Chat, vocab 32000):** the SPM glyph
+  U+2581 (token 29871) and the literal space (token 31937) collided
+  after normalisation — the converter invented the duplicate it is
+  supposed to refuse. Normalisation now never INTRODUCES a duplicate:
+  when two distinct source tokens map to the same byte string, one of
+  them keeps its ORIGINAL (unnormalised) bytes; in the classic SPM
+  pair (in either token order) the single-byte 0x20 token keeps `' '`
+  so byte coverage and `--text-prompt` stay intact, and the glyph
+  token keeps `▁`. TRUE duplicates (the source stores the same string
+  twice) are still refused with the unchanged message. Merge operands
+  resolve RAW first, then by their normalised form.
+- **Server:** the v2 import surfaces the probe's concrete reason
+  instead of a generic "probe refused the file" (`server.js`
+  `probeV2`); the import handler's existing 400 now carries e.g.
+  "the v2 converter cannot take this GGUF: vocab 66000 tokens
+  exceeds the 16-bit token format (max 65535)...".
+- **Tests:** 12 new converter checks (probe/conversion agreement for
+  the big-vocab and duplicate files, both collision orders convert
+  with original bytes kept and RUN in the engine, the true-glyph
+  duplicate still refuses in both probe and conversion, raw-first
+  merge resolution) + 2 new server tests (both refusal reasons
+  reach the client over HTTP; the refused import leaves no model
+  behind). `tools/gguf_minimal_llama.py` gains `--vocab N` /
+  `--dup-token` fixture flags for exactly these cases. Existing
+  refusals stay green, including `refusal: duplicate-token` and
+  `refusal: merge-u16-overflow`.
+- **Docs:** FORMAT-V2.md §3.2.3 gains the 16-bit token domain
+  paragraph (SPEC); the converter docstring documents the acceptance
+  function; this entry and the session notes.
+- **Verification:** gguf-conv suite 0 failures (incl. all new
+  checks), C suites 234/152/216 0 failures, server suite 63/63
+  (3 consecutive runs), pyflakes clean, bandit medium+ 0, eslint
+  clean. The two new server tests POST on fresh sockets
+  (`agent:false`): an earlier suite test (413-drain/429 family)
+  legitimately leaves a closed connection in undici's global pool,
+  and a request handed that dead socket fails with EPIPE before it
+  reaches the server route — a client-side pool race, documented in
+  `.agents/errors.md`, not a server bug.
+
+## 2026-11-25 (round 20) — web console can now pin the sampler seed; full surface parity verified + info.md
 
 An external feature request asked for exactly what this repository
 already is (C inference tool, `.hydra` load, seed + token-ID prompt,

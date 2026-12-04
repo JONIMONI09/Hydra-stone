@@ -464,6 +464,24 @@ feature (`hydra-run --text-prompt`, see `--help` and the README) requires
   without `merges` is legal (no BPE, byte-level encoding only).
   `n_elements` may be 0 only by omitting the tensor (the directory
   requires `n_elements >= 1`). **[CODE]**
+* **16-bit token domain (round 21, issue #92).** The merge operands
+  are `u16`, and the ENGINE that consumes them addresses every token
+  by a 16-bit id (`hydra_engine_step`, `hydra_sample_token`, the
+  sampling and penalty paths in `src/hydra_moe.c` and
+  `include/hydra_model.h` are all `uint16_t` in and out). The
+  container therefore has a HARD vocabulary ceiling of 65535 tokens:
+  a `v2.vocab_size` above 65535, or a merge rule with an operand
+  above 65535, would name a token id the engine cannot form. Raising
+  the ceiling is a FORMAT change (32-bit ids end to end, a new
+  `U32_PAIRS` type, new engine signatures), not a converter fix. The
+  converter enforces the domain LOUDLY and in BOTH directions:
+  `tools/gguf_to_hydra2.py` refuses a larger vocabulary at
+  conversion time ("vocab N tokens exceeds the 16-bit token format"),
+  and its `--probe` runs the SAME acceptance function, so a file the
+  conversion would refuse probes `ok:false` with the same reason
+  (round 21, issue #92: Llama-3.2-3B-Instruct, vocab 128256, used to
+  probe `ok:true` and then die mid-conversion). Token strings
+  themselves are NOT width-limited — only the IDS are. **[SPEC]**
 
 The **encoding** (`hydra_moe_encode_text`, `include/hydra_moe.h`) is
 byte-level BPE with the GPT-2-style priority rule:
