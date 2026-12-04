@@ -9,7 +9,7 @@ name: Lint & Security
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
 
 permissions:
@@ -189,12 +189,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Speed-up (2026-12-04, PLANNING.md P0.1): the linters used to be
+      # pip-installed from the network on every run. setup-python now
+      # caches the wheel downloads, keyed on requirements.txt - and
+      # pinning the versions in that file makes the gate deterministic:
+      # a linter release can no longer turn CI red on a run nobody
+      # touched. The pins are the versions that were "latest" on
+      # 2026-12-04, so this changes nothing about today's verdicts.
+      # NOTE: the lockfile must be named exactly requirements.txt -
+      # setup-python's pip cache does not match other names.
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
 
-      - name: Install pyflakes + bandit
-        run: python3 -m pip install --quiet pyflakes bandit
+      - name: Install pyflakes + bandit (pinned, cached)
+        run: python3 -m pip install --quiet -r requirements.txt
 
       # Hard gate: any unused import, undefined name or redefinition fails.
       - name: pyflakes (all tools/)
@@ -370,11 +380,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          # Same pinned + cached lockfile as the python-lint job
+          # (requirements.txt): the wheel downloads are a cache hit
+          # from the second run on, and the pins make the verdicts
+          # deterministic (PLANNING.md P0.1).
+          cache: pip
 
       # PyYAML is for the structure gate below (strict Agent Skills frontmatter).
       # The scanner itself is stdlib-only and never touches the network.
-      - name: Install PyYAML, pyflakes, bandit
-        run: python3 -m pip install --quiet pyyaml pyflakes bandit
+      - name: Install PyYAML, pyflakes, bandit (pinned, cached)
+        run: python3 -m pip install --quiet -r requirements.txt
 
       # Self-test FIRST: if a rule stopped firing, the tree scan would look green
       # while detecting nothing. Every rule must fire on its fixture (R25).
@@ -669,7 +684,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [ 'c-cpp', 'javascript-typescript' ]
+        language: ['c-cpp', 'javascript-typescript']
     steps:
       - uses: actions/checkout@v4
 
