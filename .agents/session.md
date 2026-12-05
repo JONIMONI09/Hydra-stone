@@ -2839,3 +2839,35 @@ Close-out items:
 Only remaining P1 item: the owner-machine Acceptance (1.1B, 16 tokens
 greedy, four numbers 1/N cores x cache off/on + stream hash == the
 1-core value) - owner-only (sandbox: no model/GPU, R32).
+
+## Round 27 — 2026-12-05 — Git/branch maintenance: full cleanup, branch delete + recreate from main, sync PR
+
+Owner sequence: "aufräumen, alles resetten, nur deine Änderungen
+übernehmen", then (via ask_user) "arena/18c6ce18-bestai löschen, neu
+laden dann holen von main", then "open a pull request for the changes".
+
+- Cleanup (all safety-verified: each item checked to be fully in main
+  before touching): deleted stale local branch r21-pr (bb8eeb6),
+  fast-forwarded local main d2b92a9 -> c2159e8 (0 commits outside
+  origin/main), removed .cache/ (3 old ccache watcher scripts), stopped
+  the 30s CI monitor. Working tree fully clean, only 2 local branches
+  left (main + the session branch).
+- Branch delete + recreate: safety guards (0 commits of the branch
+  outside main, 0 open PRs from it) then git push origin --delete +
+  push again => remote branch re-created as a fresh copy of main and
+  re-linked to the local upstream. Final: local branch = local main =
+  origin/main = origin/branch = c2159e8 (0/0).
+- Left alone deliberately: 18 stale remote branches (other sessions /
+  dependabot / fix-remediation / backup) - outside the owner's
+  authorization for this round.
+- UI explanation (owner saw a stale Arena session bar: "BestAI",
+  "+58644 -332"): the +/- is the diff vs the session BASE commit
+  4b9e075e (all session work vs its original fork point), NOT vs main
+  (which is 0/empty, verified). "BestAI" is the cached pre-rename repo
+  slug; the panel needs a session reload to refresh. Nothing to fix in
+  the repo itself.
+- PR attempt: GitHub rejects an empty PR ("No commits between main and
+  arena/18c6ce18-bestai") because the branch is identical to main -
+  every session change is already merged (PRs #96-#100). Owner chose
+  "session note + PR": this round note is the commit that makes the
+  requested sync PR possible.
