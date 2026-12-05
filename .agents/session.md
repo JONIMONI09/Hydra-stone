@@ -2803,3 +2803,39 @@ analysieren, wenn fertig dann PR". Surveyed the full .md corpus (~45 files,
 - Deep claim-by-claim re-verification (R6/R26, e.g. every README
   capability statement) is OUT of scope for this quick pass - noted, not
   claimed.
+
+### P1 close-out (round 26, 2026-12-05)
+
+Owner: "merge alles in einen [PR] + remote fixen". Established the true
+state (git + plan doc + a fresh gate run): Phase 1 is ALREADY implemented
+and merged into main (PR #96, commit 481b09d); the rulebook + doc pass are
+merged too (PR #99, 2e8a8ed). No new code is needed - the remaining P1
+deliverable is the section 7.4 post-merge close-out, done here in ONE PR.
+
+Verified (measured, fresh `make clean && make test-run`, exit 0):
+hydra-test 234/0, jni-batch-test 128/0, large-model-test 7/0, gguf 101/0,
+hydra2-test 152/0, hydra-moe-test 275/0.
+
+Close-out items:
+- Branch synced to origin/main (2e8a8ed), 0/0 (R39: the standing branch is
+  synced, never replaced) - the "remote fixen".
+- PLANNING.md: header "ONE PR pending the owner merge" -> "P1 MERGED
+  (PR #96 -> main b859c80, commit 481b09d)"; corrected the P0 PR number
+  (the ccache 4.x-proof close-out went via PR #95, not #96); recorded the
+  ccache CI saga close (PR #98, 06a3c86 -> ed4abea, 3/3 runs 9/9 jobs);
+  P1.8 ticked (all gate legs green on main) with the test-count baseline
+  clarification (it tracks only the main suite, x86 234 / arm 243,
+  unchanged - P1's +59 assertions live in the deliberately-untracked
+  hydra-moe-test, verified in tools/test_count_check.sh + ci.yml).
+- README.md roadmap: added the Phase 1 checked entry (exact file +
+  function references, per section 7.4).
+- CHANGELOG.md: the P1 entry already exists (round 25) - no change.
+- Linear: PRO-69 created (Phase 1) and set to Done, with the PR #96
+  reference + attachment (the plan's "PRO-69+" per-phase task; none
+  existed yet).
+- tools/test_count_baseline.txt: verified CORRECT, no edit (P1 only
+  extended the untracked hydra-moe-test; hydra-test is still 234).
+
+Only remaining P1 item: the owner-machine Acceptance (1.1B, 16 tokens
+greedy, four numbers 1/N cores x cache off/on + stream hash == the
+1-core value) - owner-only (sandbox: no model/GPU, R32).
