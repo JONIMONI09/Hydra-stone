@@ -8,7 +8,9 @@
 > (R3). A stale capability inventory is how agents waste turns on tools
 > that do not exist or block on commands the harness kills.
 >
-> Last updated: 2026-12-04 (round 25) — CI status monitor + P1 CLI knobs.
+> Last updated: 2026-12-04 (ccache fix-now, R42) — ccache confirmed ABSENT
+> from the sandbox; CI log-blob/annotations channel + `gh` check-runs API
+> quirk documented.
 
 ## Platform
 
@@ -69,9 +71,24 @@
 ### Shell tools (inside `bash`)
 - `git` / `gh` (authenticated), `python3` + `pip` (venvs under `/tmp`),
   `node` / `npm`, `make`, `gcc`/`clang` front-ends (host image),
-  `curl`/`wget` (allowlisted hosts only), `ccache` (host image),
-  `qemu-aarch64-static`, JDK/NDK (as used by the workflows),
-  plus the repo's own `tools/*.sh` gates.
+  `curl`/`wget` (allowlisted hosts only), `qemu-aarch64-static`,
+  JDK/NDK (as used by the workflows), plus the repo's own `tools/*.sh`
+  gates.
+- **`ccache` is NOT in the sandbox** (verified 2026-12-04:
+  `command -v ccache` is empty). It is installed on the CI runners
+  (ubuntu apt / macos brew) for the ccache-backed CI legs, but the
+  sandbox cannot run ccache locally — so ccache behaviour (cache hits,
+  the launcher vs symlink wrapper, `--set-config`) cannot be reproduced
+  here and is only verifiable via the CI run + its annotations
+  (R32/R41/R42). (An earlier version of this file wrongly listed ccache
+  as "host image"; corrected per R37.)
+- **CI job logs are blob-blocked from the sandbox** (the log blob is on
+  `blob.core.windows.net` / `results-receiver.actions.githubusercontent.com`,
+  both off the allowlist → `gh run view --log` EOFs). The only readable CI
+  diagnostic channel is the **check-run annotations** API: find the
+  check-run ids via `commits/<sha>/check-runs` (NOT
+  `actions/runs/<id>/check-runs`, which 404s), then read
+  `check-runs/<id>/annotations`. See the `ci-triage` skill + `Environment.md`.
 - **NO cron daemon** (`cron`/`crond`/`crontab` absent — verified 2026-12-04):
   periodic/background jobs = `start_process` processes (R36). The repo's
   CI "cron jobs" (R36): `tools/ci_status_watch.sh` (STANDING status

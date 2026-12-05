@@ -15,7 +15,7 @@
 | 1 | `../AGENTS.md` | Single entry point: protocol, architecture, gates. |
 | 2 | `session.md` | What was done, current plan, progress. **Read before code; update after every step.** |
 | 3 | `errors.md` | Every error ever hit + root cause + fix + prevention. |
-| 4 | `rules.md` | 35 standing rules (R1–R35; R33 = verifiable session-start read protocol, enforced by gate 1j; R34 = untrusted input / AI-threat gate; R35 = readable, machine-valid agent docs). |
+| 4 | `rules.md` | 42 standing rules (R1–R42; R33 = verifiable session-start read protocol, enforced by gate 1j; R34 = untrusted input / AI-threat gate; R35 = readable, machine-valid agent docs; R36–R42 = background CI/execution, tool inventory, collect-at-end, post-merge sync, no-idle turns, volatile-fact web lookup, self-diagnosing CI steps). |
 | 5 | `user.md` | **Owner's standing directives** — highest priority after safety. |
 | 6 | `Environment.md` | Per-AI sandbox notes: tested tool install paths, failures, workarounds. |
 
@@ -57,8 +57,6 @@ auto-discovery keeps working while all agent docs stay in `.agents/`
 - `docs/` at the root — **product** documentation (FORMAT.md, FORMAT-V2.md,
   GGUF-IMPORT.md, ARCHITECTURE.md, LARGE-MODELS.md): read by humans and
   agents, shipped with the project.
-  GGUF-IMPORT.md, ARCHITECTURE.md): read by humans and agents, shipped with
-  the project.
 - `.subagents/` — the seven-member team (three research, three critics, one
   security scanner): one folder per member with `ORIGINAL.md`, `AGENTS.md`,
   `SKILL.md`, `codegraph.py`, `ERROR.md`, `REQUESTS.md`, `PROPOSALS.md` and

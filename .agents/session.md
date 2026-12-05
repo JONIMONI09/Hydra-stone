@@ -2731,3 +2731,75 @@ readable channel). Also:
   exact uncacheable reason via CCACHE_DEBUG.
 - Validated locally: both run bodies pass `bash -n`; no masquerade
   symlink leftovers; step boundaries clean.
+
+### RESOLVED: ccache regression fixed - PR #98 merged, proof steps GREEN (22:10Z)
+
+- Owner direction (custom, 22:06Z): "Versuche alles möglich, nichts
+  beschädigen/löschen/weglassen, bitte schauen" -> merged #98 (ed4abea,
+  22:06:39Z, mergedBy JONIMONI09) - the only path, since the ccache legs
+  are main-only and the fix is purely additive (nothing deleted/omitted).
+- main run 47435045287: neon-test (ubuntu) "Install ccache (host build)"
+  = SUCCESS; build-test (macos) "Install ccache + prove the wrapper
+  intercepts" = SUCCESS (macOS had regressed on 570c9ae - now green);
+  build-test (ubuntu) ccache proof in progress (same code as neon-test).
+  So the absolute-path launcher (CC_BIN, cc->gcc->clang) + non-fatal
+  --set-config RESOLVED the regression.
+- The 570c9ae root cause is un-pinned to a single line (the runner log
+  blob is unreadable from this sandbox), but it is now moot: the rewritten
+  step is self-diagnosing (any future failure is named in the annotations)
+  and the launcher is bulletproof, so it is robust. Full run (cross-compile
+  + ASan/UBSan builds, unchanged code) completing; watcher
+  main-run-green-watcher-60309c4b confirms the terminal green.
+
+### Rulebook improved from the ccache lesson (2026-12-04)
+
+Owner: "weiter, schaue Regelwerk, verbessern ggf, mache alles intelligent".
+- **R42 (new, rules.md):** a CI step wrapping an external tool must be
+  self-diagnosing at EVERY command (named `::error::` annotation + tool
+  state), because the sandbox can't read the runner log blob; the "only
+  annotation is 'exit code N'" signature = failure BEFORE the diagnostic
+  block; best-effort tuning must be non-fatal (`|| warn`).
+- **tools.md (R37 fix):** ccache is NOT in the sandbox (was wrongly listed
+  as "host image"); added the CI log-blob/annotations channel + the
+  `commits/{sha}/check-runs` -> `check-runs/{id}/annotations` path (NOT
+  `actions/runs/{id}/check-runs`, which 404s).
+- **errors.md (R3):** logged the 570c9ae ccache regression (symptom /
+  cause / fix / prevention).
+- **ci-triage skill:** the new exit-code-only signature + the check-runs
+  id-lookup + slug fixed to the current `Hydra-stone` (BestAI redirects).
+- Validator: `check_subagents.py` 25 checks / 0 failures.
+
+### CONFIRMED GREEN: main ed4abea, all 3 runs success, 9/9 jobs
+
+Run 47435045287 (and the 47435045481 / 47435045520 pushes) = **success**.
+All 9 jobs green: lint, JNI bridge, llama.cpp pin, Portability scan,
+GPU bench, build-test (ubuntu + macos), neon-test, Android APK. All three
+ccache proof steps = success AND both "Prove the build used ccache" steps
+= success (the host build genuinely used ccache with cacheable calls, not
+just the probe). The ccache P0 (main-only neon-test + build-test) is
+GREEN. **ccache fix-now task COMPLETE: main is green.** Rulebook
+improvements committed 1c751d6 (branch, 1 ahead of main; landing on main
+is the owner's merge call).
+
+### Doc-pass: whole-repo analysis + consistency fixes (PR, 2026-12-04)
+
+Owner: "ALLES PUSHEN, .md anpassen schnell, optimieren, alles Doku
+analysieren, wenn fertig dann PR". Surveyed the full .md corpus (~45 files,
+24.8k lines). Verified + fixed:
+- **Rules count 35 (R1–R35) -> 42 (R1–R42)** was stale in 3 places:
+  AGENTS.md, README.md, .agents/README.md (rules.md has R1–R42 since
+  2026-12-04). Fixed all 3.
+- **.agents/README.md:** removed a duplicated "product documentation"
+  fragment.
+- **Repo-slug consistency (operational only):** the repo was renamed
+  BestAI -> Hydra-stone (GitHub redirects the old name). Fixed the
+  operational `gh api` command examples to the current slug: Environment.md
+  (2), android-lint-gate skill (1), ci-triage skill (earlier this session).
+  LEFT the historical records as-written (SESSION-ARCHIVE, RESEARCH-LOG,
+  past session.md PR links) - accurate for when they were made + the URLs
+  redirect; falsifying history is worse (R6/R34).
+- Verified clean: check_subagents.py 25/0; no "35 standing rules" left; no
+  other stale "ccache available" claims; key cross-refs resolve.
+- Deep claim-by-claim re-verification (R6/R26, e.g. every README
+  capability statement) is OUT of scope for this quick pass - noted, not
+  claimed.

@@ -22,7 +22,7 @@ only gate that sees the LINT-ONLY classes (see below).
 ## Reading the job output
 
 ```bash
-gh api repos/JONIMONI09/BestAI/check-runs/<job_id>/annotations --jq \
+gh api repos/JONIMONI09/Hydra-stone/check-runs/<job_id>/annotations --jq \
   '.[] | .annotation_level + " | " + (.path // "n/a") + ":" + (.start_line|tostring) + " | " + (.message[:300])'
 ```
 

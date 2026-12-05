@@ -351,3 +351,36 @@ unless they explicitly override it in the same session.
     Complements R26 (do not trust a *description*): R41 is the
     proactive half — go to the web for the volatile fact in the first
     place, instead of trusting parametric memory at all.
+42. **R42 — A CI step that wraps an external tool must be self-diagnosing
+    at EVERY command, not just the final check** (learned 2026-12-04 from
+    the ccache regression, PR #97 → #98). The sandbox **cannot read the
+    runner log blob** (it lives on `blob.core.windows.net` /
+    `results-receiver.actions.githubusercontent.com`, both off the network
+    allowlist, so `gh run view --log` EOFs). The **only** readable
+    diagnostic channel is the **check-run annotations** API
+    (`commits/<sha>/check-runs` to find the run's check-run ids, then
+    `check-runs/<id>/annotations` — NOT `actions/runs/<id>/check-runs`,
+    which 404s). Therefore a CI step whose failure must be debugged must
+    emit a NAMED `::error::`/`::notice::` annotation at **every** command
+    that can fail — the failing command plus the tool's state (version,
+    resolved binary, active config) — not only inside a trailing "if the
+    check failed" block.
+    - **Why:** with the default `set -e`, a failure at any mid-step line
+      exits before the trailing diagnostic block, leaving only the generic
+      "Process completed with exit code N" annotation and an unrecoverable
+      cause (this is exactly what the 570c9ae ccache regression produced).
+    - **Recognize the signature:** a red step whose **only** annotation is
+      "Process completed with exit code N" (no custom message) means the
+      failure is at a `set -e` line **before** the step's own diagnostic
+      block - i.e. the step is not self-diagnosing. Rewrite it to be
+      self-diagnosing (R25 "prove the gate fails" + R32 "measure, don't
+      guess"); never guess which line failed.
+    - **Best-effort tuning must be non-fatal:** configuration that is NOT
+      required for the step's core job (e.g. ccache `compiler_check` /
+      `base_dir`, which affect cross-run hit rate but not interception)
+      must be a `|| <warn>` fallback, never a hard `set -e` gate, so it
+      cannot mask the real failure.
+    - First application: the neon-test + build-test ccache steps
+      (launcher + `--set-config` + probe), rewritten so a future failure
+      is named in the annotations. Runner-side twin of R25; read side in
+      the `ci-triage` skill.
