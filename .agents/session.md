@@ -2780,3 +2780,26 @@ just the probe). The ccache P0 (main-only neon-test + build-test) is
 GREEN. **ccache fix-now task COMPLETE: main is green.** Rulebook
 improvements committed 1c751d6 (branch, 1 ahead of main; landing on main
 is the owner's merge call).
+
+### Doc-pass: whole-repo analysis + consistency fixes (PR, 2026-12-04)
+
+Owner: "ALLES PUSHEN, .md anpassen schnell, optimieren, alles Doku
+analysieren, wenn fertig dann PR". Surveyed the full .md corpus (~45 files,
+24.8k lines). Verified + fixed:
+- **Rules count 35 (R1–R35) -> 42 (R1–R42)** was stale in 3 places:
+  AGENTS.md, README.md, .agents/README.md (rules.md has R1–R42 since
+  2026-12-04). Fixed all 3.
+- **.agents/README.md:** removed a duplicated "product documentation"
+  fragment.
+- **Repo-slug consistency (operational only):** the repo was renamed
+  BestAI -> Hydra-stone (GitHub redirects the old name). Fixed the
+  operational `gh api` command examples to the current slug: Environment.md
+  (2), android-lint-gate skill (1), ci-triage skill (earlier this session).
+  LEFT the historical records as-written (SESSION-ARCHIVE, RESEARCH-LOG,
+  past session.md PR links) - accurate for when they were made + the URLs
+  redirect; falsifying history is worse (R6/R34).
+- Verified clean: check_subagents.py 25/0; no "35 standing rules" left; no
+  other stale "ccache available" claims; key cross-refs resolve.
+- Deep claim-by-claim re-verification (R6/R26, e.g. every README
+  capability statement) is OUT of scope for this quick pass - noted, not
+  claimed.

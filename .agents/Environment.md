@@ -259,9 +259,9 @@
      diagnostic path:** the check-run annotations API reads the findings
      the job itself emitted:
      ```bash
-     gh api repos/JONIMONI09/BestAI/actions/runs/<runId>/jobs \
+     gh api repos/JONIMONI09/Hydra-stone/actions/runs/<runId>/jobs \
          --jq '.jobs[] | select(.conclusion=="failure") | {id, name}'
-     gh api repos/JONIMONI09/BestAI/check-runs/<jobId>/annotations \
+     gh api repos/JONIMONI09/Hydra-stone/check-runs/<jobId>/annotations \
          --jq '.[] | {path, line: .start_line, annotation_level, message}'
      ```
      This is how the `HydraApp.kt:1011` Unresolved reference 'last'

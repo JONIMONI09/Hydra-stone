@@ -466,7 +466,7 @@ wall times: `.agents/session.md` (rounds 23/24).
 ├── docs/GGUF-IMPORT.md        GGUF import, absmean ternarisation, limits
 ├── docs/FORMAT-V2.md          .hydra2 sparse-MoE format — CANONICAL v2 spec, implemented (container + MoE inference + GGUF converter)
 ├── .agents/                     everything an agent reads: rules, errors, session, skills, docs
-├── .agents/rules.md                   35 standing rules (R1–R35)
+├── .agents/rules.md                   42 standing rules (R1–R42)
 ├── .agents/errors.md                  Every bug: symptom / cause / fix / prevention
 ├── .agents/session.md                 Live session plan (old rounds: .agents/docs/SESSION-ARCHIVE.md)
 ├── .agents/skills/                    Agent Skills (2026 spec); .claude/skills is a symlink here
