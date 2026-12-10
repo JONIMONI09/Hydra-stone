@@ -2842,6 +2842,8 @@ greedy, four numbers 1/N cores x cache off/on + stream hash == the
 
 ## Round 27 — 2026-12-05 — Git/branch maintenance: full cleanup, branch delete + recreate from main, sync PR
 
+**Session start (R33):** 2026-12-05 (branch `arena/18c6ce18-bestai`). Read: `.agents/session.md`, `.agents/rules.md`, `.agents/Environment.md`, `.agents/errors.md`, `.agents/tools.md`.
+
 Owner sequence: "aufräumen, alles resetten, nur deine Änderungen
 übernehmen", then (via ask_user) "arena/18c6ce18-bestai löschen, neu
 laden dann holen von main", then "open a pull request for the changes".
